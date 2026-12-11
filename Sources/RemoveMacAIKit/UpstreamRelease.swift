@@ -2,8 +2,8 @@
 
 extension Debloat {
     /// The upstream tag, branch or commit that was vendored.
-    public static let upstreamRef = "v1.2.2"
-    public static let upstreamCommit = "12cef181676e622be65be8cd721993d802395c14"
+    public static let upstreamRef = "v1.3.3"
+    public static let upstreamCommit = "8bc4d3db36e6fe9943b6a36ff86bcd4b37608238"
     /// The upstream commit's date, YYYY-MM-DD.
-    public static let upstreamDate = "2026-11-21"
+    public static let upstreamDate = "2026-12-11"
 }
