@@ -565,6 +565,81 @@ func selfTest() -> Bool {
     "other updates, the running version and an empty list don't count as a pending macOS update")
   check(PendingUpdate.slowedBy(Profile.Installed()) == nil, "no update warning without the profile")
 
+  func activated(_ status: Int, _ json: [String: Any]) -> String {
+    switch Pro.activation(status: status, json: json) {
+    case .success(let (id, monthly)): return id + (monthly ? " monthly" : "")
+    case .failure(let error): return "\(error)"
+    }
+  }
+  check(activated(200, ["id": "act", "license_key": ["status": "granted"]]) == "act"
+    && activated(404, [:]) == "\(Pro.LicenseError.notFound)"
+    && activated(403, ["detail": "limit reached"]) == "\(Pro.LicenseError.refused("limit reached"))",
+    "a Polar activation gives its id, and a missing or refused key says why")
+  check(activated(200, ["id": "act", "license_key": ["status": "granted", "benefit_id": Pro.monthlyBenefitID]]) == "act monthly"
+    && activated(200, ["id": "act", "license_key": ["status": "granted", "benefit_id": "other"]]) == "act",
+    "a monthly key is told apart from yearly and lifetime keys")
+  var monthly = Pro.State()
+  monthly.key = "k"
+  monthly.confirmBy = Date(timeIntervalSince1970: 1000)
+  var lifetime = Pro.State()
+  lifetime.key = "k"
+  check(monthly.on(at: Date(timeIntervalSince1970: 999)) && !monthly.on(at: Date(timeIntervalSince1970: 1000))
+    && monthly.paused(at: Date(timeIntervalSince1970: 1000)) && lifetime.on() && !lifetime.paused() && !Pro.State().on(),
+    "a monthly key pauses Pro after its confirm date, and other keys never pause")
+  if case .success = Pro.confirmation(status: 200, json: ["status": "granted"]),
+     case .failure(.ended) = Pro.confirmation(status: 200, json: ["status": "revoked"]),
+     case .failure(.ended) = Pro.confirmation(status: 404, json: [:]) {
+    check(true, "confirming a monthly key keeps Pro on, and an ended subscription turns it off")
+  } else {
+    check(false, "confirming a monthly key keeps Pro on, and an ended subscription turns it off")
+  }
+  if case .failure(.refused) = Pro.activation(status: 200, json: ["id": "act", "license_key": ["status": "revoked"]]) {
+    check(true, "a revoked license key doesn't unlock Pro")
+  } else {
+    check(false, "a revoked license key doesn't unlock Pro")
+  }
+  check(Pro.forSale || Pro.activate("anything") == .notForSale, "a key isn't sent anywhere while Pro isn't on sale")
+  if let local = Tweaks.all.first(where: { !$0.inProfile }), let profiled = Tweaks.all.first(where: { $0.inProfile }) {
+    let journaled: Set<String> = [local.id, profiled.id]
+    check(Pro.drifted(journaled: journaled, state: { _ in .notApplied }).map(\.id) == [local.id]
+      && Pro.drifted(journaled: journaled, state: { _ in .applied }).isEmpty
+      && Pro.drifted(journaled: [], state: { _ in .notApplied }).isEmpty,
+      "after an update only per-user settings RemoveMacAI changed are put back")
+  }
+  if getuid() != 0, let local = Tweaks.all.first(where: { !$0.inProfile }) {
+    let realFolder = Engine.folder
+    Engine.folder = FileManager.default.temporaryDirectory.appendingPathComponent("removemacai-selftest-\(UUID().uuidString)")
+    defer {
+      try? FileManager.default.removeItem(at: Engine.folder)
+      Engine.folder = realFolder
+    }
+    var journal = Engine.Journal()
+    journal.entries["k"] = .init(tweak: local.id, date: Date(), previous: .pref(nil))
+    Engine.save(journal)
+    let firstLook = Pro.resetByUpdate(state: { _ in .notApplied })
+    let sameBuild = Pro.resetByUpdate(state: { _ in .notApplied })
+    var state = Pro.load()
+    state.lastBuild = "older"
+    Pro.save(state)
+    let updated = Pro.resetByUpdate(state: { _ in .notApplied }).map(\.id)
+    state.lastBuild = "older"
+    state.key = "k"
+    Pro.save(state)
+    check(firstLook.isEmpty && sameBuild.isEmpty && updated == [local.id] && Pro.resetByUpdate(state: { _ in .notApplied }).isEmpty,
+      "without Pro, settings a macOS update reset are pointed out once per update")
+  }
+  let loginAgent = Pro.agent(label: Pro.watchLabel, arguments: ["x"], weekly: false)
+  let weeklyAgent = Pro.agent(label: Pro.cleanLabel, arguments: ["x"], weekly: true)
+  check(loginAgent["RunAtLoad"] as? Bool == true && loginAgent["StartCalendarInterval"] == nil
+    && weeklyAgent["RunAtLoad"] == nil && weeklyAgent["StartCalendarInterval"] != nil,
+    "the update watch runs at login and the clean-up once a week")
+  let oldState = try? JSONDecoder().decode(Pro.State.self, from: Data(#"{"key":"k"}"#.utf8))
+  check(oldState?.key == "k" && oldState?.watch == false && oldState?.weeklyClean == [],
+    "a Pro state file missing newer fields still reads")
+  var rootOwned = StorageItem(id: "test", title: "test", detail: "")
+  rootOwned.paths = ["/usr"]
+  check(Pro.ownPaths(rootOwned).paths.isEmpty, "the weekly clean-up skips files another user owns, so it never asks for a password")
+
   print(failed == 0 ? Term.green("all checks passed") : Term.red("\(failed) failed"))
   return failed == 0
 }

@@ -3,7 +3,7 @@ import Observation
 import SwiftUI
 
 enum Page: Hashable {
-  case overview, intelligence, group(TweakGroup), background, storage, changes
+  case overview, intelligence, group(TweakGroup), background, storage, changes, pro
 
   var title: String {
     switch self {
@@ -13,6 +13,7 @@ enum Page: Hashable {
     case .background: return "Background Items"
     case .storage: return "Storage"
     case .changes: return "Undo"
+    case .pro: return "RemoveMacAI Pro"
     }
   }
 
@@ -24,6 +25,7 @@ enum Page: Hashable {
     case .background: return "gearshape.2"
     case .storage: return "internaldrive"
     case .changes: return "arrow.uturn.backward"
+    case .pro: return "star.circle"
     }
   }
 }
@@ -83,6 +85,8 @@ final class AppModel {
 
   static weak var shared: AppModel?
 
+  var updateReset: [Tweak] = []
+
   init() {
     reload(resetChoices: true)
     AppModel.shared = self
@@ -94,7 +98,7 @@ final class AppModel {
   func setMoreTools(_ on: Bool) {
     showMoreTools = on
     UserDefaults.standard.set(on, forKey: Self.moreToolsKey)
-    if !on, let page, page != .overview, page != .intelligence, page != .changes { self.page = .overview }
+    if !on, let page, page != .overview, page != .intelligence, page != .changes, page != .pro { self.page = .overview }
   }
 
   func openWelcome() {
@@ -222,6 +226,14 @@ final class AppModel {
   func switchedOn(in group: TweakGroup) -> (on: Int, total: Int) {
     let tweaks = Tweaks.all.filter { $0.group == group && state($0) != .unsupported && state($0) != .managed }
     return (tweaks.filter { wanted.contains($0.id) }.count, tweaks.count)
+  }
+
+  func checkUpdateReset() { updateReset = Pro.resetByUpdate(state: state) }
+
+  func putBackUpdateReset() {
+    updateReset.forEach { toggle($0, true) }
+    updateReset = []
+    DispatchQueue.main.async { self.reviewing = true }
   }
 
   func discard() { reload(resetChoices: true) }
