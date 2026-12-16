@@ -15,6 +15,17 @@ struct ContentView: View {
           if model.pendingCount > 0 { PendingBar() }
         }
     }
+    .alert("The macOS update reset \(model.updateReset.count) of your settings",
+           isPresented: Binding(get: { !model.updateReset.isEmpty }, set: { if !$0 { model.updateReset = [] } })) {
+      Button("Put Them Back") { model.putBackUpdateReset() }
+      if Pro.forSale {
+        Button("See RemoveMacAI Pro") { model.page = .pro }
+      }
+      Button("Not Now", role: .cancel) {}
+    } message: {
+      Text("RemoveMacAI can put them back now. Pro puts them back by itself after every macOS update.")
+    }
+    .task { model.checkUpdateReset() }
     .sheet(isPresented: $model.showingWelcome) { WelcomeSheet() }
     .sheet(isPresented: $model.reviewing) { ReviewSheet() }
     .sheet(isPresented: Binding(get: { model.run != nil }, set: { if !$0 { model.dismissRun() } })) {
@@ -34,6 +45,7 @@ struct DetailView: View {
     case .background: BackgroundView()
     case .storage: StorageView()
     case .changes: ChangesView()
+    case .pro: ProView()
     }
   }
 }
@@ -64,9 +76,11 @@ struct Sidebar: View {
           row(.storage)
           row(.changes)
         }
+        row(.pro)
       } else {
         row(.intelligence, badge: model.aiPending ? Text("1") : nil)
         row(.changes)
+        row(.pro)
       }
     }
     .listStyle(.sidebar)
@@ -352,7 +366,7 @@ struct ApproveProfileView: View {
       if !remove {
         DisclosureGroup("What's in this profile?", isExpanded: $showContents) {
           VStack(alignment: .leading, spacing: 8) {
-            Text("It turns off the Apple Intelligence features you chose, points the model downloads at a closed address on your own Mac so macOS can't fetch them again, and holds the settings marked with a lock. Nothing else.")
+            Text("It turns off the Apple Intelligence features you chose, points the model downloads at a folder on Apple's server that doesn't exist, so macOS can't fetch them again, and holds the settings marked with a lock. Nothing else.")
               .fixedSize(horizontal: false, vertical: true)
             Button("Show the Profile File") { NSWorkspace.shared.activateFileViewerSelecting([Profile.file]) }
               .buttonStyle(.link)
@@ -431,6 +445,21 @@ struct FinishedView: View {
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 10).fill(.quaternary.opacity(0.5)))
       }
+      if problems.contains(where: { $0.hasSuffix(KnowledgeGraph.needsAccess) }) {
+        Button("Open Full Disk Access Settings") { Commands.openFullDiskAccessSettings() }
+      }
+      if problems.isEmpty && Pro.forSale && !Pro.unlocked {
+        VStack(spacing: 6) {
+          Text("Pro puts these settings back after every macOS update and cleans up every Sunday.")
+            .multilineTextAlignment(.center).frame(maxWidth: 420)
+            .fixedSize(horizontal: false, vertical: true)
+          Button("See RemoveMacAI Pro") {
+            model.dismissRun()
+            model.page = .pro
+          }
+          .buttonStyle(.link)
+        }
+      }
       if problems.isEmpty {
         VStack(spacing: 6) {
           Text("I make RemoveMacAI by myself in my spare time. If it was useful to you, you can sponsor it on GitHub.")
@@ -438,6 +467,11 @@ struct FinishedView: View {
             .fixedSize(horizontal: false, vertical: true)
           Link("Sponsor on GitHub", destination: URL(string: "https://github.com/sponsors/omlahore")!)
         }
+      }
+      VStack(spacing: 2) {
+        Toggle("Check for updates every week", isOn: Bindable(model).weeklyUpdates)
+        Text("It asks GitHub for the latest version number and sends nothing about your Mac.")
+          .font(.caption).foregroundStyle(.secondary)
       }
       Text("Changed your mind? Undo in the sidebar puts everything back.")
         .font(.callout).foregroundStyle(.secondary)

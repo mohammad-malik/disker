@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-let version = "1.2.2"
+let version = "1.4.0"
 
 enum Commands {
   /// How to undo, as the person ran us: the one-line installer passes its own
@@ -12,7 +12,8 @@ enum Commands {
 
   static func header() {
     let os = ProcessInfo.processInfo.operatingSystemVersion
-    print(Term.bold("RemoveMacAI") + Term.dim(" \(version)  ·  macOS \(os.majorVersion).\(os.minorVersion)"))
+    let patch = os.patchVersion > 0 ? ".\(os.patchVersion)" : ""
+    print(Term.bold("RemoveMacAI") + Term.dim(" \(version)  ·  macOS \(os.majorVersion).\(os.minorVersion)\(patch)"))
     print()
   }
 
@@ -36,12 +37,53 @@ enum Commands {
       print(Term.dim("  macOS removes deleted model files itself, so System Settings can count them for a while."))
     }
     print()
-    warnPendingUpdate()
+    if printKnowledgeGraph() { print() }
+    warnOldProfile()
+    let reset = Pro.resetByUpdate(state: Snapshot().state)
+    if !reset.isEmpty {
+      print(Term.yellow("!") + " The macOS update reset \(reset.count) of your settings. Put them back with: removemacai apply "
+        + reset.map(\.id).joined(separator: " "))
+      if Pro.forSale { print(Term.dim("  Pro puts them back by itself after every macOS update: \(Pro.buyURL(from: "cli-update").absoluteString)")) }
+    }
     if isOff() {
       print(Term.green("Apple Intelligence is off.") + Term.dim(" Undo with: \(undo)"))
     } else {
       print("Turn it off with: " + Term.bold("removemacai"))
     }
+  }
+
+  /// What macOS has collected about the person, and how to stop it. False when
+  /// this Mac has no knowledge graph.
+  @discardableResult
+  static func printKnowledgeGraph() -> Bool {
+    guard Tweaks.tweak(KnowledgeGraph.key)?.supported == true, KnowledgeGraph.access() != .missing else { return false }
+    print(Term.bold("Personal knowledge graph"))
+    guard let scan = KnowledgeGraph.scan() else {
+      print(Term.dim("  RemoveMacAI needs Full Disk Access to count what macOS has collected about you."))
+      return true
+    }
+    if KnowledgeGraph.state() == .applied {
+      print("  " + Term.green("stopped") + Term.dim(" (macOS has nothing in it)"))
+      return true
+    }
+    if scan.isEmpty {
+      print(Term.dim("  empty for now"))
+      return true
+    }
+    let n = { (v: Int) in v.formatted() }
+    print("  " + Term.pad("People", 40) + Term.yellow(n(scan.people)))
+    print("  " + Term.pad("Messages, calls and other interactions", 40) + Term.yellow(n(scan.interactions)))
+    for app in scan.apps {
+      print("  " + Term.dim(Term.pad("  from \(app.name)", 40) + n(app.count)))
+    }
+    print("  " + Term.pad("Facts about people, places and events", 40) + Term.yellow(n(scan.facts)))
+    print(Term.dim("  macOS builds this even with Apple Intelligence off, and has no setting to stop it."))
+    if Pro.unlocked {
+      print(Term.dim("  Stop it with: removemacai apply knowledge-graph"))
+    } else if Pro.forSale {
+      print(Term.dim("  Pro stops it and keeps it stopped after every restart: \(Pro.buyURL(from: "cli-knowledge-graph-scan").absoluteString)"))
+    }
+    return true
   }
 
   @discardableResult
@@ -91,12 +133,18 @@ enum Commands {
     let offSummary = keep.isEmpty ? "Apple Intelligence is off." : "The selected features are off."
 
     if profileReady && modelsBefore == 0 {
-      print(Term.green(offSummary) + " No models remain in the sets selected for removal.")
+      let leftover = sets.filter { Models.present($0) }.compactMap { Catalog.modelSet($0)?.title }
+      if leftover.isEmpty {
+        print(Term.green(offSummary) + " No models remain in the sets selected for removal.")
+      } else {
+        print(Term.green(offSummary) + " Apple's asset service lists no models in the sets selected for removal, but files are still in the folder for "
+          + leftover.joined(separator: ", ") + ". macOS protects that folder, so only macOS can remove them.")
+      }
       if !sets.isEmpty {
         print(Term.dim("macOS removes deleted model files itself, so System Settings can count them for a while."))
       }
       warnKeptButOff(keep)
-      warnPendingUpdate()
+      warnOldProfile()
       print(Term.dim("Check it with: removemacai status    Undo with: \(undo)"))
       return true
     }
@@ -175,12 +223,12 @@ enum Commands {
     print()
     if removalComplete {
       print(Term.green("Done.") + " " + offSummary)
-      print(Term.dim("I make RemoveMacAI by myself. If it was useful, you can sponsor it: https://github.com/sponsors/omlahore"))
+      proLine()
     } else {
       print(Term.yellow("Incomplete.") + " " + offSummary + " The profile remains installed; model removal is incomplete.")
     }
     warnKeptButOff(keep)
-    warnPendingUpdate()
+    warnOldProfile()
     print(Term.dim("Check it with: removemacai status    Undo with: \(undo)"))
     return removalComplete
   }
@@ -238,10 +286,40 @@ enum Commands {
     }
   }
 
-  static func warnPendingUpdate() {
-    guard let update = PendingUpdate.slowedBy(Profile.installed()) else { return }
-    print(Term.yellow("!") + " \(update) is ready to install. Its download can stop for about 2 hours of awake time while macOS retries the blocked models, then it carries on by itself.")
-    print(Term.dim("  To skip the wait: removemacai on, restart, update, then removemacai off."))
+  /// The one-line installer leaves nothing behind, so nothing on the Mac can
+  /// say what a macOS update switched back on.
+  static func appLine() {
+    let env = ProcessInfo.processInfo.environment["REMOVEMACAI_UNDO"]
+    let apps = ["/Applications", NSHomeDirectory() + "/Applications"]
+    guard let install = appInstall(undo: env), !apps.contains(where: { FileManager.default.fileExists(atPath: $0 + "/RemoveMacAI.app") }) else { return }
+    print("A macOS update can switch some of this back on. The free app shows you what came back when you open it:")
+    print("  " + install)
+  }
+
+  static func appInstall(undo: String?) -> String? {
+    guard let undo, undo.hasSuffix(" -s revert") else { return nil }
+    return undo.dropLast("revert".count) + "app"
+  }
+
+  static func proLine() {
+    if Pro.unlocked { return }
+    appLine()
+    if Pro.forSale && isatty(STDOUT_FILENO) == 0 {
+      print("Setting up several Macs? RemoveMacAI Pro Team keeps up to 10 of them set up for $99 a year: \(Pro.buyURL(from: "cli-unattended").absoluteString)")
+      return
+    }
+    if Pro.forSale {
+      print(Term.dim("Pro puts these settings back after every macOS update and cleans up weekly: \(Pro.buyURL(from: "cli-finished").absoluteString)"))
+    }
+    print(Term.dim("I make RemoveMacAI by myself. If it was useful, you can sponsor it: https://github.com/sponsors/omlahore"))
+  }
+
+  static func warnOldProfile() {
+    let profile = Profile.installed()
+    guard profile.retries else { return }
+    let keep = profile.kept.isEmpty ? "" : " --keep " + profile.kept.sorted().joined(separator: ",")
+    print(Term.yellow("!") + " The profile on this Mac is from an older RemoveMacAI. With it, a macOS update can look stuck for about 2 hours while macOS retries the blocked models.")
+    print(Term.dim("  Run removemacai off\(keep) and approve the new profile at least 3 hours before you update macOS."))
     print()
   }
 
