@@ -202,7 +202,7 @@ struct CleanUpReview: View {
                 Text(status(for: node))
                     .foregroundStyle(node.isProtected ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
             }
-            .width(min: 90, ideal: 120, max: 160)
+            .width(min: 130, ideal: 140, max: 180)
             TableColumn("Size") { node in
                 Text(node.size.map(\.formattedBytes) ?? "—")
                     .monospacedDigit()
@@ -245,8 +245,9 @@ struct CleanUpReview: View {
         case .path:
             switch preview.operation {
             case .uninstall:
-                return node.subtitle == "Personal data kept" ? "Kept" : "Moves to Trash"
-            case .clean, .purge, .installer: return "Deleted"
+                return node.subtitle == "Personal data kept" ? "Will be kept" : "Will move to Trash"
+            // Future tense: this is a preview, and nothing has gone yet.
+            case .clean, .purge, .installer: return "Will be deleted"
             case .optimize: return ""
             }
         }

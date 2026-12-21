@@ -225,9 +225,20 @@ struct StorageCard: View {
                 }
             }
 
-            ProgressView(value: min(1, max(0, volume?.usedFraction ?? 0)))
-                .progressViewStyle(.linear)
-                .tint(color(for: volume?.usedFraction ?? 0))
+            // Drawn rather than a tinted `ProgressView`: the AppKit bar behind that drops its
+            // tint when the app's appearance changes while running, so a nearly full disk
+            // went back to reading as accent blue.
+            let fraction = min(1, max(0, volume?.usedFraction ?? 0))
+            Capsule()
+                .fill(.quaternary)
+                .frame(height: 6)
+                .overlay(alignment: .leading) {
+                    GeometryReader { proxy in
+                        Capsule()
+                            .fill(color(for: fraction))
+                            .frame(width: proxy.size.width * CGFloat(fraction))
+                    }
+                }
                 .accessibilityHidden(true)
 
             if let volume {

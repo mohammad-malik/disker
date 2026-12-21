@@ -263,8 +263,12 @@ struct CleanUpView: View {
         switch preview.operation {
         case .clean:
             lines.append("Mole deletes these files permanently. They don't go to the Trash, and this can't be undone.")
+            // Said whether or not the Trash has anything in it now: Mole empties it by default,
+            // and anything trashed between this preview and the run goes with it.
             if preview.notes.contains(where: { if case .emptiesTrash = $0 { return true } else { return false } }) {
                 lines.append("Mole also empties your Trash. Protect the Trash in the list if you want to keep it.")
+            } else if !cleanUp.isProtected(NSHomeDirectory() + "/.Trash") {
+                lines.append("Mole also empties the Trash by default. Protect it from Mole Settings to keep what's in it.")
             }
             if preview.notes.contains(.adminStepsSkipped) {
                 lines.append("System caches are skipped, because they need an administrator password.")

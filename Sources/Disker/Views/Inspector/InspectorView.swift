@@ -29,6 +29,10 @@ struct InspectorView: View {
                 ContentUnavailableView("No Scan", systemImage: "chart.pie")
             }
         }
+        // Every state has to stretch. The hosting controller turns the view's maximum size
+        // into a constraint, and a placeholder with a fixed height capped the whole split
+        // view, leaving it a band across the middle of the window before the first scan.
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         // No width, no material. This is hosted by an `NSSplitViewItem` inspector, which
         // supplies the column sizing and renders the panel itself.
     }
@@ -42,7 +46,7 @@ struct InspectorView: View {
             ProgressView()
                 .progressViewStyle(.linear)
             if let progress {
-                LabeledContent("Files so far", value: progress.filesScanned.formatted())
+                FactRow("Files so far", progress.filesScanned.formatted())
                     .monospacedDigit()
             }
             Text("Details appear here when the scan finishes.")
@@ -183,24 +187,22 @@ struct InspectorView: View {
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
 
-                LabeledContent("Kind", value: kindDescription(node))
-                LabeledContent("Category", value: segment.category.rawValue)
+                FactRow("Kind", kindDescription(node))
+                FactRow("Category", segment.category.rawValue)
 
                 if node.isDirectory {
-                    LabeledContent("Contains", value: "\(node.fileCount.formatted()) files")
+                    FactRow("Contains", "\(node.fileCount.formatted()) files")
                     if !node.children.isEmpty {
-                        LabeledContent("Direct items", value: node.children.count.formatted())
+                        FactRow("Direct items", node.children.count.formatted())
                     }
                 }
 
                 if let accessed = node.accessTime {
-                    LabeledContent(
-                        "Last opened",
-                        value: Self.relativeFormatter.localizedString(for: accessed, relativeTo: Date()))
+                    FactRow("Last opened", Self.relativeFormatter.localizedString(for: accessed, relativeTo: Date()))
                 } else if node.kind == .file {
                     // Distinguishes "never opened" from "the filesystem doesn't record it",
                     // which matters because the recommendations refuse to guess either way.
-                    LabeledContent("Last opened", value: "Not recorded")
+                    FactRow("Last opened", "Not recorded")
                 }
 
                 if node.flags.contains(.deduplicated) {
@@ -298,21 +300,14 @@ struct InspectorView: View {
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
 
-                LabeledContent("Files", value: result.root.fileCount.formatted())
-                LabeledContent("Time", value: String(format: "%.1f s", result.duration))
+                FactRow("Files", result.root.fileCount.formatted())
+                FactRow("Time", String(format: "%.1f s", result.duration))
                 if result.deduplicatedBytes > 0 {
-                    LabeledContent("Shared, counted once", value: result.deduplicatedBytes.formattedBytes)
+                    FactRow("Shared, counted once", result.deduplicatedBytes.formattedBytes)
                         .help("Hard links and APFS clones share storage. Disker counts it once.")
                 }
                 if result.inaccessibleCount > 0 {
-                    LabeledContent("Unreadable folders") {
-                        HStack(spacing: 4) {
-                            Text(result.inaccessibleCount.formatted())
-                            Image(systemName: "info.circle")
-                                .foregroundStyle(model.hasFullDiskAccess ? Color.secondary : Color.orange)
-                        }
-                    }
-                    .help(unreadableNotice(count: result.inaccessibleCount))
+                    FactRow("Unreadable folders", result.inaccessibleCount.formatted())
                     Text(unreadableNotice(count: result.inaccessibleCount))
                         .font(.caption)
                         .foregroundStyle(model.hasFullDiskAccess ? Color.secondary : Color.orange)
@@ -400,5 +395,28 @@ private struct LargestItemRow: View {
         case .symlink: return "arrow.turn.up.right"
         case .file: return "doc.fill"
         }
+    }
+}
+
+/// A label on the left and its value on the right, as Finder's Get Info lays out facts.
+/// `LabeledContent` only does this inside a `Form`; in a plain stack it runs the two together.
+private struct FactRow: View {
+    let label: String
+    let value: String
+
+    init(_ label: String, _ value: String) {
+        self.label = label
+        self.value = value
+    }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(label)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            Text(value)
+                .multilineTextAlignment(.trailing)
+        }
+        .accessibilityElement(children: .combine)
     }
 }

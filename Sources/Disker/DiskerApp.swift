@@ -62,6 +62,7 @@ struct DiskerApp: App {
         .defaultSize(width: 1000, height: 700)
 
         Settings { SettingsView(model: model, appearance: appearance) }
+            .windowResizability(.contentSize)
     }
 }
 
@@ -87,6 +88,11 @@ struct ContentView: View {
         // AppKit still insets the *contents* of each column, so nothing ends up under the
         // toolbar. Empty on macOS 26, where the columns are inset panels by design.
         .ignoresSafeArea(.container, edges: SystemLook.isFlushSidebar ? .top : [])
+        // Presented from the window's root rather than from one column, since it is about the
+        // whole app and now appears before anything else, during onboarding.
+        .sheet(isPresented: $model.showingAccessSheet) {
+            FullDiskAccessSheet(model: model)
+        }
         // The title names where you are, the subtitle what you are looking at — the way
         // Finder and Mail title their windows after the selected sidebar item.
         .navigationTitle(model.section.title)
@@ -356,8 +362,10 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 480)
-        .fixedSize(horizontal: false, vertical: true)
+        // Short enough to show whole, so it never scrolls. Without this the grouped form
+        // reported an ideal height a little under its content and grew a scroll bar.
+        .scrollDisabled(true)
+        .frame(width: 480, height: 492)
         .onAppear { model.refreshFullDiskAccess() }
     }
 

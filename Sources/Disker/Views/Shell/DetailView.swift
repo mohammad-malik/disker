@@ -48,9 +48,6 @@ struct DetailView: View {
         // `SplitShell` for why: the modifier's panel is clipped by this column, which left it
         // rounded along the top and square along the bottom while the sidebar beside it was
         // rounded all the way round.
-        .sheet(isPresented: $model.showingAccessSheet) {
-            FullDiskAccessSheet(model: model)
-        }
     }
 
     private func errorBanner(_ message: String) -> some View {

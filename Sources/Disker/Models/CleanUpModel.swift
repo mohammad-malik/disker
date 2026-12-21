@@ -389,7 +389,7 @@ final class CleanUpModel {
         let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
         NSWorkspace.shared.open(
             [url], withApplicationAt: terminal, configuration: NSWorkspace.OpenConfiguration()
-        ) { _, error in
+        ) { [weak self] _, error in
             guard let error else { return }
             Task { @MainActor [weak self] in
                 self?.lastError = "Couldn't open Terminal: \(error.localizedDescription)"
