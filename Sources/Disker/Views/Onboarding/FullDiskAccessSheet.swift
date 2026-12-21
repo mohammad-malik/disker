@@ -8,7 +8,6 @@ import SwiftUI
 /// prompt for Desktop, Documents and Downloads. One explanation up front replaces those.
 struct FullDiskAccessSheet: View {
     @Bindable var model: AppModel
-    @Environment(\.dismiss) private var dismiss
 
     private var isOnboarding: Bool { model.accessSheetMode == .onboarding }
 
@@ -82,7 +81,7 @@ struct FullDiskAccessSheet: View {
                     if isOnboarding {
                         model.finishOnboarding(scanWithoutAccess: true)
                     } else {
-                        dismiss()
+                        model.continueWithoutAccess()
                     }
                 }
                 .keyboardShortcut(.cancelAction)

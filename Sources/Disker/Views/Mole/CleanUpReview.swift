@@ -11,6 +11,10 @@ struct ReviewNode: Identifiable, Hashable {
         case counted
         /// Not a path Mole lists, e.g. "npm cache · would clean" or emptying the Trash.
         case action
+        /// One of Mole's own rows, for a section its file list has no paths for.
+        case item
+        /// Mentioned by Mole and left alone.
+        case info
     }
 
     let id: String
@@ -22,7 +26,7 @@ struct ReviewNode: Identifiable, Hashable {
     let isProtected: Bool
     var children: [ReviewNode]?
 
-    var canProtect: Bool { path != nil && !isProtected && kind != .section }
+    var canProtect: Bool { path != nil && !isProtected && kind != .section && kind != .info }
 }
 
 /// The Review step: what Mole would remove, grouped the way Mole groups it, with a way to
@@ -60,10 +64,19 @@ struct CleanUpReview: View {
 
     // MARK: - Summary
 
+    /// Bytes Mole will now leave alone, by the same rule Mole applies (a parent of a
+    /// protected path is kept whole).
     private var protectedBytes: UInt64 {
-        preview.paths
-            .filter { $0.coveredBy == nil && MoleConfigFile.matches(path: $0.path, entries: cleanUp.whitelist) }
-            .reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }
+        ReviewNodeBuilder.protectedBytes(in: preview, matcher: cleanUp.whitelistMatcher)
+    }
+
+    /// Whether anything is left for the run to do once protected rows are taken out.
+    private var hasWorkLeft: Bool {
+        let matcher = cleanUp.whitelistMatcher
+        let openPaths = preview.paths.contains { $0.coveredBy == nil && matcher?.protects($0.path) != true }
+        if preview.operation == .purge { return openPaths }
+        return openPaths || effectiveBytes > 0
+            || nodes.contains { $0.children?.contains { $0.kind == .action && !$0.isProtected } == true }
     }
 
     private var effectiveBytes: UInt64 {
@@ -112,12 +125,18 @@ struct CleanUpReview: View {
                 }
                 Spacer()
             }
+            if let problem = cleanUp.whitelistProblem {
+                Label(problem, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             ForEach(Array(preview.notes.enumerated()), id: \.offset) { _, note in
                 noteRow(note)
             }
             if preview.operation.honoursWhitelist, !preview.paths.isEmpty {
                 Label(
-                    "Right-click a row and choose Protect to keep it. Mole skips protected locations every time it runs.",
+                    "Select a row and choose Protect to keep it. Mole skips protected locations every time it runs.",
                     systemImage: "lock")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -132,10 +151,11 @@ struct CleanUpReview: View {
         case .adminStepsSkipped where preview.operation == .clean:
             HStack(spacing: 6) {
                 Label(
-                    "System caches need an administrator password, so they're skipped here.",
+                    "System caches need an administrator password, so this preview leaves them out.",
                     systemImage: "lock.shield")
-                Button("Clean in Terminal Instead…") { cleanUp.confirmingHandoff = true }
+                Button("Clean in Terminal Instead…") { cleanUp.requestHandoff() }
                     .buttonStyle(.link)
+                    .disabled(cleanUp.handoffPreview == nil)
             }
             .font(.callout)
             .foregroundStyle(.secondary)
@@ -174,29 +194,25 @@ struct CleanUpReview: View {
     // MARK: - Table
 
     private var nodes: [ReviewNode] {
-        ReviewNodeBuilder.nodes(for: preview, whitelist: cleanUp.whitelist)
+        ReviewNodeBuilder.nodes(for: preview, matcher: cleanUp.whitelistMatcher)
     }
 
+    /// One line per row, so the outline's disclosure triangles sit on the text's baseline
+    /// rather than centred against a two-line cell.
     private var table: some View {
         Table(nodes, children: \.children, selection: $selection) {
             TableColumn("Name") { node in
-                HStack(spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
                     icon(for: node)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(node.title)
-                            .fontWeight(node.kind == .section ? .semibold : .regular)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        if let subtitle = node.subtitle {
-                            Text(subtitle)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                    }
+                    (Text(node.title)
+                        .fontWeight(node.kind == .section ? .semibold : .regular)
+                        + Text(node.subtitle.map { "   " + $0 } ?? "")
+                        .font(.callout)
+                        .foregroundStyle(.secondary))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
-                .help(node.path.map(PathText.pretty) ?? node.title)
+                .help(node.path.map(PathText.pretty) ?? node.subtitle.map { "\(node.title) — \($0)" } ?? node.title)
             }
             TableColumn("Status") { node in
                 Text(status(for: node))
@@ -206,11 +222,13 @@ struct CleanUpReview: View {
             TableColumn("Size") { node in
                 Text(node.size.map(\.formattedBytes) ?? "—")
                     .monospacedDigit()
-                    .foregroundStyle(node.kind == .counted ? .tertiary : .primary)
+                    .foregroundStyle(node.kind == .counted || node.kind == .info ? .tertiary : .primary)
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }
             .width(min: 70, ideal: 90, max: 120)
         }
+        // Stripes would run past the last row to the bottom of the pane.
+        .alternatingRowBackgrounds(.disabled)
         .contextMenu(forSelectionType: ReviewNode.ID.self) { ids in
             contextMenu(for: ids)
         } primaryAction: { ids in
@@ -228,6 +246,8 @@ struct CleanUpReview: View {
             case .section: return "folder"
             case .path, .counted: return node.path.map { ($0 as NSString).pathExtension.isEmpty } == false ? "doc" : "folder"
             case .action: return "gearshape"
+            case .item: return "square.stack"
+            case .info: return "info.circle"
             }
         }()
         Image(systemName: symbol)
@@ -241,7 +261,9 @@ struct CleanUpReview: View {
         switch node.kind {
         case .section: return ""
         case .counted: return "Included above"
+        case .info: return "Not removed"
         case .action: return "Mole runs this"
+        case .item: return "Will be deleted"
         case .path:
             switch preview.operation {
             case .uninstall:
@@ -286,7 +308,7 @@ struct CleanUpReview: View {
             if !protectable.isEmpty || !unprotectable.isEmpty { Divider() }
             if !protectable.isEmpty {
                 Button(protectable.count == 1 ? "Protect" : "Protect \(protectable.count) Items") {
-                    for node in protectable { if let path = node.path { cleanUp.protect(path) } }
+                    protect(protectable)
                 }
             }
             if !unprotectable.isEmpty {
@@ -297,13 +319,33 @@ struct CleanUpReview: View {
         }
     }
 
+    /// Rows this preview lists, so protecting them keeps the preview: it only shrinks what
+    /// the run removes.
+    private func protect(_ nodes: [ReviewNode]) {
+        for node in nodes { if let path = node.path { cleanUp.protect(path, listedInPreview: true) } }
+        selection = []
+    }
+
+    private var selectedProtectable: [ReviewNode] {
+        selection.compactMap { find($0) }.filter(\.canProtect)
+    }
+
     // MARK: - Footer
 
     private var footer: some View {
         HStack(spacing: 10) {
             Button("Preview Again") { cleanUp.preview() }
+                .disabled(cleanUp.isBusy)
             if preview.operation == .uninstall {
                 Button("Back to Apps") { cleanUp.reset() }
+            }
+            if preview.operation.honoursWhitelist {
+                let protectable = selectedProtectable
+                Button(protectable.count > 1 ? "Protect \(protectable.count) Items" : "Protect") {
+                    protect(protectable)
+                }
+                .disabled(protectable.isEmpty || cleanUp.whitelistMatcher == nil)
+                .help("Keep the selected rows. Mole skips protected locations every time it runs.")
             }
             MoleLogPopoverButton(log: preview.log)
             Spacer()
@@ -311,6 +353,12 @@ struct CleanUpReview: View {
                 Text("This preview is over 15 minutes old.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+            } else if let blocker = cleanUp.reviewBlocker {
+                Label(blocker, systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .help(blocker)
             }
             primaryAction
         }
@@ -331,25 +379,28 @@ struct CleanUpReview: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
             .keyboardShortcut(.defaultAction)
-            .disabled(cleanUp.runnablePreview == nil || effectiveBytes == 0)
+            // Purge with empty folders included can be all zero bytes and still real work.
+            .disabled(cleanUp.runnablePreview == nil || !hasWorkLeft || cleanUp.whitelistMatcher == nil)
         case .uninstall:
-            Button("Uninstall in Terminal…") { cleanUp.confirmingHandoff = true }
+            Button("Uninstall in Terminal…") { cleanUp.requestHandoff() }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .keyboardShortcut(.defaultAction)
+                .disabled(cleanUp.handoffPreview == nil)
         case .installer:
             Button("Show in Recommendations") { model.select(.recommendations) }
                 .help("Disker's Recommendations can move installers to the Trash, so you can undo")
-            Button("Choose in Terminal…") { cleanUp.confirmingHandoff = true }
+            Button("Choose in Terminal…") { cleanUp.requestHandoff() }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .keyboardShortcut(.defaultAction)
-                .disabled(preview.paths.isEmpty)
+                .disabled(cleanUp.handoffPreview == nil)
         case .optimize:
-            Button("Optimize in Terminal…") { cleanUp.confirmingHandoff = true }
+            Button("Optimize in Terminal…") { cleanUp.requestHandoff() }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .keyboardShortcut(.defaultAction)
+                .disabled(cleanUp.handoffPreview == nil)
         }
     }
 }
@@ -357,9 +408,19 @@ struct CleanUpReview: View {
 /// Builds the review outline from a preview.
 enum ReviewNodeBuilder {
 
-    static func nodes(for preview: MolePreview, whitelist: [String]) -> [ReviewNode] {
+    /// Bytes of listed paths Mole will now leave alone. Rows counted under a parent are part
+    /// of the parent's figure, and protecting one keeps the whole parent, so only parents
+    /// are summed.
+    static func protectedBytes(in preview: MolePreview, matcher: MoleWhitelist?) -> UInt64 {
+        guard let matcher else { return 0 }
+        return preview.paths
+            .filter { $0.coveredBy == nil && matcher.protects($0.path) }
+            .reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }
+    }
+
+    static func nodes(for preview: MolePreview, matcher: MoleWhitelist?) -> [ReviewNode] {
         func isProtected(_ path: String) -> Bool {
-            MoleConfigFile.matches(path: path, entries: whitelist)
+            matcher?.protects(path) ?? false
         }
 
         func pathNode(_ entry: MolePathEntry, kind: ReviewNode.Kind, subtitle: String?) -> ReviewNode {
@@ -431,6 +492,17 @@ enum ReviewNodeBuilder {
             for orphan in entries where orphan.coveredBy != nil && !parents.contains(where: { $0.path == orphan.coveredBy }) {
                 children.append(pathNode(orphan, .counted, "Included in \(PathText.pretty(orphan.coveredBy ?? ""))"))
             }
+            // A section the file list has nothing for: Mole's own rows, so the table still
+            // accounts for what Mole's total includes.
+            if entries.isEmpty {
+                for item in category?.items ?? [] where item.kind == .cleanable && !isAction(item) {
+                    children.append(
+                        ReviewNode(
+                            id: "item|\(section)|\(item.id)", kind: .item, title: item.name,
+                            subtitle: item.detail, size: item.size > 0 ? item.size : nil,
+                            path: nil, isProtected: false, children: nil))
+                }
+            }
             // Commands Mole runs rather than paths it lists.
             for item in category?.items ?? [] where item.kind == .cleanable && isAction(item) {
                 let isTrash = item.name == "Trash"
@@ -444,13 +516,18 @@ enum ReviewNodeBuilder {
             }
             guard !children.isEmpty else { return nil }
 
+            // With listed paths, the section is what is left of them once protected ones are
+            // taken out, down to zero. Only a section with no paths falls back to Mole's rows.
             let total = parents.filter { !isProtected($0.path) }.reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }
             let labels = category?.items.filter { $0.kind == .cleanable }.map(\.name).prefix(4)
                 .joined(separator: ", ")
+            let size: UInt64? = parents.isEmpty
+                ? (category.map(\.totalSize).flatMap { $0 > 0 ? $0 : nil })
+                : total
             return ReviewNode(
                 id: "section|" + section, kind: .section, title: section,
                 subtitle: labels?.isEmpty == false ? labels : "\(children.count) items",
-                size: total > 0 ? total : category?.totalSize, path: nil, isProtected: false,
+                size: size, path: nil, isProtected: false,
                 children: children)
         } + notRemovedNode(preview)
     }
@@ -476,7 +553,7 @@ enum ReviewNodeBuilder {
                 isProtected: false,
                 children: items.map { section, item in
                     ReviewNode(
-                        id: "info|\(section)|\(item.id)", kind: .counted, title: item.name,
+                        id: "info|\(section)|\(item.id)", kind: .info, title: item.name,
                         subtitle: item.detail.map { "\(section) — \($0)" } ?? section,
                         size: item.size > 0 ? item.size : nil, path: nil, isProtected: false,
                         children: nil)

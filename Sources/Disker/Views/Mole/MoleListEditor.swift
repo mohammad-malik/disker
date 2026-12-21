@@ -52,16 +52,38 @@ struct MoleListEditor: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
+            if let problem {
+                Label(problem, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if cleanUp.isRunning {
+                Label("Mole is running. Its settings can't change until it finishes.", systemImage: "lock")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
             List(entries, id: \.self, selection: $selection) { entry in
-                Text(entry)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(entry)
+                HStack(spacing: 6) {
+                    Text(entry)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let reason = ignoredReason(entry) {
+                        Spacer(minLength: 4)
+                        Label("Mole ignores this", systemImage: "exclamationmark.triangle")
+                            .labelStyle(.iconOnly)
+                            .foregroundStyle(.orange)
+                            .help("Mole ignores this entry: \(reason).")
+                    }
+                }
+                .help(entry)
             }
             .listStyle(.bordered)
             .alternatingRowBackgrounds()
             .frame(minHeight: 220)
             .onDeleteCommand(perform: removeSelected)
+            .disabled(cleanUp.isRunning)
 
             HStack(spacing: 6) {
                 Button {
@@ -76,7 +98,7 @@ struct MoleListEditor: View {
                 } label: {
                     Image(systemName: "minus")
                 }
-                .disabled(selection.isEmpty)
+                .disabled(selection.isEmpty || cleanUp.isRunning)
                 .help("Remove the selected entries")
                 .accessibilityLabel("Remove")
 
@@ -87,9 +109,22 @@ struct MoleListEditor: View {
                 .textFieldStyle(.roundedBorder)
                 .onSubmit(addTyped)
                 Button("Add", action: addTyped)
-                    .disabled(newEntry.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(typedProblem != nil)
             }
             .controlSize(.regular)
+            .disabled(cleanUp.isRunning)
+
+            if let typedProblem, !newEntry.trimmingCharacters(in: .whitespaces).isEmpty {
+                Text("Mole won't accept this: \(typedProblem).")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            if let error = cleanUp.lastError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             HStack {
                 Text(MoleConfigFile(kind: kind == .whitelist ? .whitelist : .purgePaths).url.path)
@@ -99,8 +134,11 @@ struct MoleListEditor: View {
                     .truncationMode(.middle)
                     .textSelection(.enabled)
                 Spacer()
-                Button("Done") { dismiss() }
-                    .keyboardShortcut(.defaultAction)
+                Button("Done") {
+                    cleanUp.lastError = nil
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
@@ -108,7 +146,25 @@ struct MoleListEditor: View {
         .onAppear { cleanUp.reloadConfigFiles() }
     }
 
+    private var fileKind: MoleConfigFile.Kind { kind == .whitelist ? .whitelist : .purgePaths }
+
+    private var problem: String? {
+        kind == .whitelist ? cleanUp.whitelistProblem : cleanUp.purgePathsProblem
+    }
+
+    /// The same check Mole makes when it reads the file, so nothing is added that it would
+    /// drop with a warning.
+    private var typedProblem: String? {
+        MoleConfigFile.problem(with: newEntry, kind: fileKind)
+    }
+
+    private func ignoredReason(_ entry: String) -> String? {
+        guard kind == .whitelist else { return MoleConfigFile.problem(with: entry, kind: .purgePaths) }
+        return cleanUp.whitelistMatcher?.rejected.first { $0.entry == entry }?.reason
+    }
+
     private func add(_ entry: String) {
+        cleanUp.lastError = nil
         switch kind {
         case .whitelist: cleanUp.protect(entry)
         case .purgePaths: cleanUp.addPurgePath(entry)
@@ -117,12 +173,14 @@ struct MoleListEditor: View {
 
     private func addTyped() {
         let entry = newEntry.trimmingCharacters(in: .whitespaces)
-        guard !entry.isEmpty else { return }
+        guard !entry.isEmpty, typedProblem == nil else { return }
         add(entry)
         newEntry = ""
     }
 
     private func removeSelected() {
+        guard !cleanUp.isRunning else { return }
+        cleanUp.lastError = nil
         for entry in selection {
             switch kind {
             case .whitelist: cleanUp.unprotect(entry)

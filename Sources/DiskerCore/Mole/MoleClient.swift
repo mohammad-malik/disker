@@ -168,9 +168,11 @@ public struct MoleClient: Sendable {
             // The per-path list is the stable half. Only a file written by *this* run counts;
             // an older one would describe a different moment.
             var paths: [MolePathEntry] = []
-            if let manifest = try? String(contentsOf: MoleCleanList.defaultURL, encoding: .utf8) {
-                let generated = MoleCleanList.generatedAt(manifest)
-                if generated == nil || generated! >= startedAt.addingTimeInterval(-5) {
+            let listURL = MoleCleanList.defaultURL
+            if let manifest = try? String(contentsOf: listURL, encoding: .utf8) {
+                let modified = (try? FileManager.default.attributesOfItem(atPath: listURL.path))?[
+                    .modificationDate] as? Date
+                if MoleCleanList.isCurrent(manifest, modified: modified, startedAt: startedAt) {
                     paths = MoleCleanList.parse(manifest)
                 }
             }
@@ -195,7 +197,8 @@ public struct MoleClient: Sendable {
             let paths = MoleOutputParser.purgeCandidates(in: text)
             let summary = MoleOutputParser.summary(in: text)
             // "No artifacts found" is a real, empty answer; anything else unreadable is not.
-            if paths.isEmpty, summary == nil, !Self.saysNothingFound(text) {
+            // Neither is a total with no folders under it: there would be nothing to review.
+            if paths.isEmpty, (summary?.bytes ?? 0) > 0 || !Self.saysNothingFound(text) {
                 return .failure(.unreadable(Self.formatHint))
             }
             return .success(
@@ -219,6 +222,10 @@ public struct MoleClient: Sendable {
 
         case .uninstall:
             let paths = MoleOutputParser.uninstallPlan(in: text)
+            // A plan with nothing Disker can recognise as being removed is not a plan.
+            guard paths.contains(where: MolePreview.isUninstallRemoval) else {
+                return .failure(.unreadable(Self.formatHint))
+            }
             return .success(
                 MolePreview(
                     operation: operation, categories: [], paths: paths, summary: nil,
@@ -232,8 +239,10 @@ public struct MoleClient: Sendable {
         case .failure(let failure):
             return .failure(failure)
         case .success(let output):
-            guard output.termination == .exited(0) else {
-                return .failure(.exited(status: -1, message: Self.tail(of: output.stderr)))
+            guard case .exited(0) = output.termination else {
+                let status: Int32
+                if case .exited(let code) = output.termination { status = code } else { status = -1 }
+                return .failure(.exited(status: status, message: Self.tail(of: output.stderr)))
             }
             guard let apps = MoleApp.decodeList(output.stdout) else {
                 return .failure(.unreadable(Self.formatHint))
