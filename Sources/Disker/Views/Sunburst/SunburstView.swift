@@ -257,7 +257,7 @@ struct SunburstView: View {
             // the chart root's while the name followed the pointer, so hovering a 3 GB
             // folder inside a 212 GB volume read as "Library — 212.03 GB".
             Text((focus?.node.size ?? root?.size)?.formattedBytes ?? "—")
-                .font(.system(size: max(18, radius * 0.27), weight: .semibold, design: .rounded))
+                .font(.system(size: max(14, radius * 0.20), weight: .semibold, design: .rounded))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
@@ -266,7 +266,7 @@ struct SunburstView: View {
                 .contentTransition(.numericText())
                 .frame(maxWidth: .infinity)
             Text(model.displayName(of: focus?.node ?? root) ?? "Used")
-                .font(.system(size: max(12, radius * 0.095), weight: .medium))
+                .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
@@ -283,13 +283,13 @@ struct SunburstView: View {
                 // off-axis. The pointer cursor and the hub's lift already say "clickable"; the
                 // symbol was buying nothing worth breaking the column for.
                 Text(isSelected ? "Selected" : "Click to select this folder")
-                    .font(.system(size: max(11, radius * 0.075), weight: .semibold))
+                    .font(.caption2.weight(.semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
             } else if let caption = hubCaption(root: root, focus: focus) {
                 Text(caption)
-                    .font(.system(size: max(11, radius * 0.075), weight: .medium))
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
