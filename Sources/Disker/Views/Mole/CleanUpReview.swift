@@ -38,28 +38,31 @@ struct CleanUpReview: View {
 
     @State private var selection: Set<ReviewNode.ID> = []
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
-        VStack(spacing: 0) {
-            summaryHeader
-                .padding(.horizontal, 20)
-                .padding(.vertical, 14)
-            Divider()
+        Group {
             if preview.isEmpty && preview.paths.isEmpty {
-                ContentUnavailableView {
-                    Label("Nothing to remove", systemImage: "checkmark.circle")
-                } description: {
-                    Text(emptyMessage)
+                ScrollView {
+                    VStack(spacing: 16) {
+                        summaryCard
+                        ContentUnavailableView {
+                            Label("Nothing to remove", systemImage: "checkmark.circle")
+                        } description: {
+                            Text(emptyMessage)
+                        }
+                    }
+                    .cleanUpColumn()
                 }
             } else if preview.operation == .optimize {
-                OptimizeChecklist(categories: preview.categories)
+                OptimizeChecklist(categories: preview.categories) { summaryCard }
             } else {
-                table
+                list
             }
-            Divider()
-            footer
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
         }
+        // The actions float on glass over the list's end, with the scroll edge effect
+        // between them and the rows passing underneath.
+        .safeAreaBar(edge: .bottom) { footer }
     }
 
     // MARK: - Summary
@@ -111,73 +114,158 @@ struct CleanUpReview: View {
         return parts.joined(separator: " · ")
     }
 
-    private var summaryHeader: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(headline)
-                        .font(.title3.weight(.semibold))
+    /// The big figure on its own, with "at least" kept honest beside it.
+    private var heroFigure: (prefix: String?, figure: String, suffix: String)? {
+        switch preview.operation {
+        case .clean, .purge:
+            return (
+                preview.summary?.isLowerBound == true ? "At least" : nil,
+                effectiveBytes.formattedBytes, "can be removed")
+        case .installer:
+            return (nil, preview.paths.reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }.formattedBytes,
+                "in \(preview.paths.count) installers")
+        case .uninstall:
+            let removed = preview.paths.filter { $0.section.lowercased().contains("removed") }
+            let bytes = removed.reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }
+            return (nil, bytes.formattedBytes, "in \(removed.count) items would be removed")
+        case .optimize:
+            return nil
+        }
+    }
+
+    /// Where the bytes are, one segment per category, in the chart's colours.
+    private var segments: [SizeSegment] {
+        switch preview.operation {
+        case .clean, .uninstall:
+            var list = nodes
+                .filter { $0.kind == .section && $0.id != "section|not-removed" }
+                .filter { preview.operation != .uninstall || $0.title.lowercased().contains("removed") }
+                .map { node in
+                    SizeSegment(
+                        id: node.id, title: node.title, bytes: node.size ?? 0,
+                        color: CleanUpSectionStyle.look(for: node.title).color)
+                }
+            if preview.operation == .clean, protectedBytes > 0 {
+                list.append(SizeSegment(id: "protected", title: "Protected", bytes: protectedBytes, color: .gray.opacity(0.55)))
+            }
+            return list
+        case .purge:
+            // Grouped by kind of build folder, which is what people recognise.
+            let palette: [Color] = [
+                StorageCategory.developer.color, StorageCategory.users.color,
+                StorageCategory.applications.color, StorageCategory.media.color,
+                StorageCategory.documents.color, StorageCategory.system.color,
+            ]
+            let matcher = cleanUp.whitelistMatcher
+            let groups = Dictionary(
+                grouping: preview.paths.filter { $0.coveredBy == nil && matcher?.protects($0.path) != true },
+                by: { ($0.path as NSString).lastPathComponent })
+            let sorted = groups
+                .map { ($0.key, $0.value.reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }) }
+                .sorted { $0.1 > $1.1 }
+            var list = sorted.prefix(5).enumerated().map { index, group in
+                SizeSegment(id: group.0, title: group.0, bytes: group.1, color: palette[index % palette.count])
+            }
+            let rest = sorted.dropFirst(5).reduce(UInt64(0)) { $0 &+ $1.1 }
+            if rest > 0 {
+                list.append(SizeSegment(id: "other", title: "Other", bytes: rest, color: StorageCategory.other.color))
+            }
+            if protectedBytes > 0 {
+                list.append(SizeSegment(id: "protected", title: "Protected", bytes: protectedBytes, color: .gray.opacity(0.55)))
+            }
+            return list
+        case .installer, .optimize:
+            return []
+        }
+    }
+
+    /// The hero: the reclaimable figure, how it was found, and where it is.
+    private var summaryCard: some View {
+        CleanUpCard {
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let hero = heroFigure {
+                        if let prefix = hero.prefix {
+                            Text(prefix)
+                                .font(.headline)
+                                .foregroundStyle(.secondary)
+                        }
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(hero.figure)
+                                .font(.system(size: 40, weight: .bold))
+                                .contentTransition(.numericText())
+                            Text(hero.suffix)
+                                .font(.title3)
+                                .foregroundStyle(.secondary)
+                        }
                         .monospacedDigit()
+                        .accessibilityElement(children: .combine)
+                        .accessibilityAddTraits(.isHeader)
+                    } else {
+                        Text(headline)
+                            .font(.title.weight(.bold))
+                            .monospacedDigit()
+                            .accessibilityAddTraits(.isHeader)
+                    }
                     Text(detailLine)
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                 }
-                Spacer()
-            }
-            if let problem = cleanUp.whitelistProblem {
-                Label(problem, systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            ForEach(Array(preview.notes.enumerated()), id: \.offset) { _, note in
-                noteRow(note)
-            }
-            if preview.operation.honoursWhitelist, !preview.paths.isEmpty {
-                Label(
-                    "Select a row and choose Protect to keep it. Mole skips protected locations every time it runs.",
-                    systemImage: "lock")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                .animation(reduceMotion ? nil : .smooth, value: effectiveBytes)
+
+                if !segments.isEmpty {
+                    SizeBreakdownBar(segments: segments)
+                }
+
+                let notes = noteViews
+                if cleanUp.whitelistProblem != nil || !preview.notes.isEmpty {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let problem = cleanUp.whitelistProblem {
+                            CleanUpNote(problem, symbol: "exclamationmark.triangle.fill", tint: .orange)
+                        }
+                        notes
+                    }
+                }
             }
         }
         .accessibilityElement(children: .contain)
+    }
+
+    private var noteViews: some View {
+        ForEach(Array(preview.notes.enumerated()), id: \.offset) { _, note in
+            noteRow(note)
+        }
     }
 
     @ViewBuilder
     private func noteRow(_ note: MoleNote) -> some View {
         switch note {
         case .adminStepsSkipped where preview.operation == .clean:
-            HStack(spacing: 6) {
-                Label(
-                    "System caches need an administrator password, so this preview leaves them out.",
-                    systemImage: "lock.shield")
+            CleanUpNote(
+                text: "System caches aren't included. They need an administrator password.",
+                symbol: "lock.shield"
+            ) {
                 Button("Clean in Terminal Instead…") { cleanUp.requestHandoff() }
                     .buttonStyle(.link)
                     .disabled(cleanUp.handoffPreview == nil)
             }
-            .font(.callout)
-            .foregroundStyle(.secondary)
+            .help("This preview leaves out system caches, which need an administrator password. "
+                + "Mole includes them only if an administrator session is already active.")
         case .adminStepsSkipped:
-            Label(
+            CleanUpNote(
                 "Most of these need your administrator password, which Mole asks for in Terminal.",
-                systemImage: "lock.shield")
-                .font(.callout)
-                .foregroundStyle(.secondary)
+                symbol: "lock.shield")
         case .emptiesTrash(let items):
-            Label(
+            CleanUpNote(
                 items.map { "Empties the Trash (\($0) items). Protect the Trash row to keep it." }
                     ?? "Empties the Trash. Protect the Trash row to keep it.",
-                systemImage: "trash")
-                .font(.callout)
-                .foregroundStyle(.orange)
+                symbol: "trash", tint: .orange)
         case .partialList(let shown, let total):
-            Label(
+            CleanUpNote(
                 "Mole listed \(shown) of \(total) installers here. Terminal shows them all.",
-                systemImage: "list.bullet")
-                .font(.callout)
-                .foregroundStyle(.secondary)
+                symbol: "list.bullet")
         }
     }
 
@@ -197,44 +285,126 @@ struct CleanUpReview: View {
         ReviewNodeBuilder.nodes(for: preview, matcher: cleanUp.whitelistMatcher)
     }
 
-    /// One line per row, so the outline's disclosure triangles sit on the text's baseline
-    /// rather than centred against a two-line cell.
-    private var table: some View {
-        Table(nodes, children: \.children, selection: $selection) {
-            TableColumn("Name") { node in
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    icon(for: node)
-                    (Text(node.title)
-                        .fontWeight(node.kind == .section ? .semibold : .regular)
-                        + Text(node.subtitle.map { "   " + $0 } ?? "")
-                        .font(.callout)
-                        .foregroundStyle(.secondary))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .help(node.path.map(PathText.pretty) ?? node.subtitle.map { "\(node.title) — \($0)" } ?? node.title)
-            }
-            TableColumn("Status") { node in
-                Text(status(for: node))
-                    .foregroundStyle(node.isProtected ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
-            }
-            .width(min: 130, ideal: 140, max: 180)
-            TableColumn("Size") { node in
-                Text(node.size.map(\.formattedBytes) ?? "—")
-                    .monospacedDigit()
-                    .foregroundStyle(node.kind == .counted || node.kind == .info ? .tertiary : .primary)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-            }
-            .width(min: 70, ideal: 90, max: 120)
+    private var listTitle: String {
+        switch preview.operation {
+        case .clean: return "Categories"
+        case .purge: return "Build folders"
+        case .installer: return "Installers"
+        case .uninstall: return "What Mole would do"
+        case .optimize: return ""
         }
-        // Stripes would run past the last row to the bottom of the pane.
-        .alternatingRowBackgrounds(.disabled)
+    }
+
+    /// The categories as an inset list with native disclosure, selection, keyboard
+    /// navigation and context menus. The summary rides along as its first row so it scrolls
+    /// with the rows, under the floating switcher.
+    private var list: some View {
+        List(selection: $selection) {
+            summaryCard
+                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 12, trailing: 0))
+                .listRowSeparator(.hidden)
+                .selectionDisabled()
+
+            Section {
+                OutlineGroup(nodes, children: \.children) { node in
+                    row(node)
+                        .tag(node.id)
+                }
+            } header: {
+                Text(listTitle)
+            } footer: {
+                if preview.operation.honoursWhitelist, !preview.paths.isEmpty {
+                    Label(
+                        "Select a row and choose Protect to keep it. Mole skips protected locations every time it runs.",
+                        systemImage: "lock")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 6)
+                }
+            }
+        }
+        .listStyle(.inset)
+        .scrollContentBackground(.hidden)
+        .scrollEdgeEffectStyle(.hard, for: .vertical)
         .contextMenu(forSelectionType: ReviewNode.ID.self) { ids in
             contextMenu(for: ids)
         } primaryAction: { ids in
             if let node = find(ids.first), let path = node.path, FileManager.default.fileExists(atPath: path) {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
             }
+        }
+    }
+
+    @ViewBuilder
+    private func row(_ node: ReviewNode) -> some View {
+        let dimmed = node.kind == .counted || node.kind == .info
+        HStack(spacing: 10) {
+            if node.kind == .section {
+                CategoryBadge(look: CleanUpSectionStyle.look(for: node.title), size: 26)
+            } else {
+                icon(for: node)
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(node.title)
+                    .font(node.kind == .section ? .body.weight(.semibold) : .body)
+                    .foregroundStyle(dimmed ? .secondary : .primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if let subtitle = node.subtitle {
+                    Text(subtitle)
+                        .font(node.kind == .section ? .callout : .caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            .layoutPriority(1)
+            Spacer(minLength: 8)
+            statusView(for: node)
+            Text(node.size.map(\.formattedBytes) ?? "—")
+                .font(node.kind == .section ? .body.weight(.medium) : .body)
+                .monospacedDigit()
+                .foregroundStyle(dimmed ? .tertiary : node.isProtected ? .secondary : .primary)
+                .strikethrough(node.isProtected, color: .secondary)
+                .frame(minWidth: 72, alignment: .trailing)
+        }
+        .padding(.vertical, node.kind == .section ? 5 : 2)
+        // Separators start under the title, whatever the row puts beside it: a status label
+        // would otherwise lend the row its own leading edge.
+        .alignmentGuide(.listRowSeparatorLeading) { _ in 36 }
+        // The outline's disclosure triangle sits on the label's first baseline; moving that
+        // baseline to the row's middle centres it against a two-line row.
+        .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
+        .help(node.path.map(PathText.pretty) ?? node.subtitle.map { "\(node.title) — \($0)" } ?? node.title)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityLabel(for: node))
+    }
+
+    private func accessibilityLabel(for node: ReviewNode) -> String {
+        var parts = [node.title]
+        if let subtitle = node.subtitle { parts.append(subtitle) }
+        let status = status(for: node)
+        if !status.isEmpty { parts.append(status) }
+        parts.append(node.size.map(\.formattedBytes) ?? "no size")
+        return parts.joined(separator: ", ")
+    }
+
+    /// Only what is out of the ordinary gets a status: every row in the list is removed
+    /// unless it says otherwise, and the summary already says so.
+    @ViewBuilder
+    private func statusView(for node: ReviewNode) -> some View {
+        let text = status(for: node)
+        if node.isProtected {
+            Label("Protected", systemImage: "lock.fill")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+                .background(.orange.opacity(0.15), in: .capsule)
+        } else if !text.isEmpty, text != "Will be deleted" {
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -252,7 +422,7 @@ struct CleanUpReview: View {
         }()
         Image(systemName: symbol)
             .foregroundStyle(node.isProtected ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
-            .frame(width: 16)
+            .frame(width: 26)
             .accessibilityHidden(true)
     }
 
@@ -333,32 +503,32 @@ struct CleanUpReview: View {
     // MARK: - Footer
 
     private var footer: some View {
-        HStack(spacing: 10) {
+        GlassActionBar {
             Button("Preview Again") { cleanUp.preview() }
+                .buttonStyle(.glass)
                 .disabled(cleanUp.isBusy)
             if preview.operation == .uninstall {
                 Button("Back to Apps") { cleanUp.reset() }
+                    .buttonStyle(.glass)
             }
             if preview.operation.honoursWhitelist {
                 let protectable = selectedProtectable
-                Button(protectable.count > 1 ? "Protect \(protectable.count) Items" : "Protect") {
+                Button {
                     protect(protectable)
+                } label: {
+                    Label(protectable.count > 1 ? "Protect \(protectable.count) Items" : "Protect", systemImage: "lock")
                 }
+                .buttonStyle(.glass)
                 .disabled(protectable.isEmpty || cleanUp.whitelistMatcher == nil)
                 .help("Keep the selected rows. Mole skips protected locations every time it runs.")
             }
             MoleLogPopoverButton(log: preview.log)
-            Spacer()
+                .buttonStyle(.glass)
+        } trailing: {
             if cleanUp.previewExpired {
-                Text("This preview is over 15 minutes old.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                GlassStatusText(text: "This preview is over 15 minutes old.", symbol: "clock")
             } else if let blocker = cleanUp.reviewBlocker {
-                Label(blocker, systemImage: "exclamationmark.triangle")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .help(blocker)
+                GlassStatusText(text: blocker, symbol: "exclamationmark.triangle")
             }
             primaryAction
         }
@@ -376,30 +546,27 @@ struct CleanUpReview: View {
                     : "Delete \(effectiveBytes.formattedBytes)…")
                     .monospacedDigit()
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
+            .buttonStyle(.glassProminent)
             // No Return shortcut: the confirmation's Delete Permanently answers Return too,
             // and two presses of one key must never be enough to delete for good.
             // Purge with empty folders included can be all zero bytes and still real work.
             .disabled(cleanUp.runnablePreview == nil || !hasWorkLeft || cleanUp.whitelistMatcher == nil)
         case .uninstall:
             Button("Uninstall in Terminal…") { cleanUp.requestHandoff() }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+                .buttonStyle(.glassProminent)
                 .keyboardShortcut(.defaultAction)
                 .disabled(cleanUp.handoffPreview == nil)
         case .installer:
             Button("Show in Recommendations") { model.select(.recommendations) }
+                .buttonStyle(.glass)
                 .help("Disker's Recommendations can move installers to the Trash, so you can undo")
             Button("Choose in Terminal…") { cleanUp.requestHandoff() }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+                .buttonStyle(.glassProminent)
                 .keyboardShortcut(.defaultAction)
                 .disabled(cleanUp.handoffPreview == nil)
         case .optimize:
             Button("Optimize in Terminal…") { cleanUp.requestHandoff() }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+                .buttonStyle(.glassProminent)
                 .keyboardShortcut(.defaultAction)
                 .disabled(cleanUp.handoffPreview == nil)
         }
@@ -564,30 +731,39 @@ enum ReviewNodeBuilder {
 }
 
 /// Optimize's preview as a checklist: what Mole would change, and what needs attention.
-private struct OptimizeChecklist: View {
+private struct OptimizeChecklist<Header: View>: View {
     let categories: [MoleCategory]
+    @ViewBuilder var header: Header
 
     var body: some View {
         List {
+            header
+                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 12, trailing: 0))
+                .listRowSeparator(.hidden)
             ForEach(categories) { category in
                 Section(category.name) {
                     ForEach(category.items) { item in
-                        Label {
+                        HStack(spacing: 10) {
+                            Image(systemName: item.kind == .review ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                .foregroundStyle(item.kind == .review ? .orange : .green)
+                                .imageScale(.large)
+                                .accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(item.name)
                                 if let detail = item.detail {
                                     Text(detail).font(.caption).foregroundStyle(.secondary)
                                 }
                             }
-                        } icon: {
-                            Image(systemName: item.kind == .review ? "exclamationmark.triangle" : "checkmark.circle")
-                                .foregroundStyle(item.kind == .review ? .orange : .green)
                         }
+                        .padding(.vertical, 2)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityHint(item.kind == .review ? "Needs attention" : "")
                     }
                 }
             }
         }
         .listStyle(.inset)
+        .scrollContentBackground(.hidden)
     }
 }
 
@@ -597,7 +773,11 @@ struct MoleLogPopoverButton: View {
     @State private var isShown = false
 
     var body: some View {
-        Button("Show Details") { isShown.toggle() }
+        Button {
+            isShown.toggle()
+        } label: {
+            Label("Show Details", systemImage: "text.alignleft")
+        }
             .popover(isPresented: $isShown, arrowEdge: .top) {
                 ScrollView {
                     Text(log.isEmpty ? "Mole hasn't printed anything." : log)

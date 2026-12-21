@@ -47,34 +47,36 @@ struct UninstallAppsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("Choose apps to remove, then preview what Mole would delete with them.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+                CategoryBadge(look: CleanUpSectionStyle.look(for: .uninstall), size: 28)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Uninstall Apps")
+                        .font(.headline)
+                    Text("Choose apps to remove, then preview what Mole would delete with them.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
-                TextField("Search Apps", text: $search)
+                TextField("Search Apps", text: $search, prompt: Text("Search"))
                     .textFieldStyle(.roundedBorder)
+                    .controlSize(.large)
                     .frame(width: 220)
                     .accessibilityLabel("Search apps")
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 24)
+            .padding(.top, 8)
+            .padding(.bottom, 10)
 
             if let notice = cleanUp.notice {
-                Label(notice, systemImage: "arrow.counterclockwise")
-                    .font(.callout)
-                    .foregroundStyle(.orange)
+                CleanUpNote(notice, symbol: "arrow.counterclockwise", tint: .orange)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 20)
+                    .padding(.horizontal, 24)
                     .padding(.bottom, 8)
             }
 
             content
-            Divider()
-            footer
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
         }
+        .safeAreaBar(edge: .bottom) { footer }
         .onAppear { cleanUp.loadApps() }
     }
 
@@ -82,8 +84,10 @@ struct UninstallAppsView: View {
     private var content: some View {
         switch cleanUp.apps {
         case .notLoaded, .loading:
-            VStack(spacing: 10) {
+            VStack(spacing: 12) {
                 ProgressView()
+                    .progressViewStyle(.linear)
+                    .frame(maxWidth: 240)
                 Text("Asking Mole for your apps…").foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -94,6 +98,7 @@ struct UninstallAppsView: View {
                 Text(failure.message)
             } actions: {
                 Button("Try Again") { cleanUp.loadApps(force: true) }
+                    .buttonStyle(.glass)
             }
         case .loaded:
             Table(rows, selection: $cleanUp.selectedAppPaths, sortOrder: sortOrder) {
@@ -118,6 +123,10 @@ struct UninstallAppsView: View {
                 }
                 .width(min: 70, ideal: 90, max: 120)
             }
+            .alternatingRowBackgrounds(.disabled)
+            // The action bar floats over the table's end; the edge effect keeps rows
+            // passing underneath from reading through the glass.
+            .scrollEdgeEffectStyle(.hard, for: .vertical)
             .contextMenu(forSelectionType: String.self) { paths in
                 Button("Show in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting(paths.map { URL(fileURLWithPath: $0) })
@@ -144,20 +153,18 @@ struct UninstallAppsView: View {
     private var footer: some View {
         let selected = cleanUp.selectedApps
         let bytes = selected.reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }
-        return HStack {
-            Text(
-                selected.isEmpty
-                    ? "No apps selected"
-                    : "\(selected.count) selected · \(bytes.formattedBytes)"
-            )
-            .monospacedDigit()
-            .foregroundStyle(.secondary)
-            Spacer()
+        return GlassActionBar {
             Button("Refresh") { cleanUp.loadApps(force: true) }
+                .buttonStyle(.glass)
                 .disabled(cleanUp.isBusy)
+        } trailing: {
+            GlassStatusText(
+                text: selected.isEmpty
+                    ? "No apps selected"
+                    : "\(selected.count) selected · \(bytes.formattedBytes)")
+                .monospacedDigit()
             Button("Preview Uninstall") { cleanUp.preview() }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+                .buttonStyle(.glassProminent)
                 .keyboardShortcut(.defaultAction)
                 .disabled(selected.isEmpty || cleanUp.isBusy)
         }

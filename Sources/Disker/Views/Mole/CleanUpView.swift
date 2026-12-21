@@ -9,21 +9,24 @@ import SwiftUI
 /// destructive button only exists on the Review step of a successful preview taken in the
 /// last fifteen minutes.
 ///
-/// Content layer, so standard materials throughout; nothing here is glass.
+/// The page itself is content layer and uses standard fills. Only the floating tool switcher
+/// and each step's action bar are glass — see `CleanUpChrome`.
 struct CleanUpView: View {
     @Bindable var model: AppModel
     @Bindable var cleanUp: CleanUpModel
 
     @State private var editingList: MoleListEditor.Kind?
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            content
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .background(.background)
+        content
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // The switcher floats over the content rather than sitting in a strip above it:
+            // whatever scrolls runs underneath, behind the scroll edge effect.
+            .safeAreaBar(edge: .top) { header }
+            .background(.background)
+            .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: phaseKey)
         .onAppear {
             cleanUp.reloadConfigFiles()
             if cleanUp.version == nil { cleanUp.checkInstallation() }
@@ -66,40 +69,63 @@ struct CleanUpView: View {
         }
     }
 
+    /// Which step is on screen, for the cross-fade between steps.
+    private var phaseKey: String {
+        switch cleanUp.phase {
+        case .idle: return "idle-\(cleanUp.operation.rawValue)"
+        case .previewing: return "previewing"
+        case .review: return "review"
+        case .running: return "running"
+        case .done: return "done"
+        case .failed: return "failed"
+        }
+    }
+
     // MARK: - Header
 
+    /// The tool switcher and Mole's settings, floating on glass above the page.
+    ///
+    /// The segmented control and the settings button share one container, so the two glass
+    /// shapes read as one floating group and sample each other rather than stacking.
     private var header: some View {
-        HStack(spacing: 12) {
-            Picker("Tool", selection: $cleanUp.operation) {
-                ForEach(MoleOperation.allCases) { operation in
-                    Text(operation.title).tag(operation)
+        GlassEffectContainer(spacing: 12) {
+            HStack(spacing: 12) {
+                Picker("Tool", selection: $cleanUp.operation) {
+                    ForEach(MoleOperation.allCases) { operation in
+                        Text(operation.title).tag(operation)
+                    }
                 }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .fixedSize()
-            // One preview or run at a time, so Stop always means the one on screen.
-            .disabled(cleanUp.isBusy)
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .padding(4)
+                .floatingGlass(in: Capsule())
+                // One preview or run at a time, so Stop always means the one on screen.
+                .disabled(cleanUp.isBusy)
 
-            Spacer(minLength: 8)
+                Spacer(minLength: 8)
 
-            Menu {
-                Button("Protected Locations…") { editingList = .whitelist }
-                Button("Project Folders…") { editingList = .purgePaths }
-                Divider()
-                Link("About Mole", destination: URL(string: "https://github.com/tw93/mole")!)
-            } label: {
-                Label("Mole Settings", systemImage: "ellipsis.circle")
+                Menu {
+                    Button("Protected Locations…") { editingList = .whitelist }
+                    Button("Project Folders…") { editingList = .purgePaths }
+                    Divider()
+                    Link("About Mole", destination: URL(string: "https://github.com/tw93/mole")!)
+                } label: {
+                    Label("Mole Settings", systemImage: "slider.horizontal.3")
+                }
+                .menuIndicator(.hidden)
+                .buttonStyle(.glass)
+                .fixedSize()
+                .disabled(cleanUp.isRunning)
+                .help(cleanUp.isRunning
+                    ? "Mole's settings can't change while it runs"
+                    : "Protected locations and project folders")
             }
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .disabled(cleanUp.isRunning)
-            .help(cleanUp.isRunning
-                ? "Mole's settings can't change while it runs"
-                : "Protected locations and project folders")
         }
+        .controlSize(.large)
         .padding(.horizontal, 20)
-        .padding(.vertical, 12)
+        .padding(.top, 10)
+        .padding(.bottom, 6)
     }
 
     // MARK: - Content
@@ -117,7 +143,7 @@ struct CleanUpView: View {
                     start
                 }
             case .previewing(let started):
-                previewing(since: started)
+                CleanUpPreviewing(cleanUp: cleanUp, started: started)
             case .review(let preview):
                 CleanUpReview(model: model, cleanUp: cleanUp, preview: preview)
             case .running(let progress):
@@ -130,65 +156,76 @@ struct CleanUpView: View {
         }
     }
 
+    /// The Start step: what this tool does, said plainly, and one button to preview it.
     private var start: some View {
         let operation = cleanUp.operation
         return ScrollView {
-            VStack(spacing: 18) {
-                Image(systemName: operation.symbolName)
-                    .font(.system(size: 44, weight: .light))
-                    .foregroundStyle(.tint)
-                    .accessibilityHidden(true)
-                VStack(spacing: 6) {
-                    Text(operation.title)
-                        .font(.title2.weight(.semibold))
-                    Text(operation.summary)
-                        .font(.body)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
+            VStack(spacing: 20) {
+                VStack(spacing: 14) {
+                    CategoryBadge(look: CleanUpSectionStyle.look(for: operation), size: 64)
+                    VStack(spacing: 6) {
+                        Text(operation.title)
+                            .font(.largeTitle.weight(.semibold))
+                        Text(operation.summary)
+                            .font(.title3)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 440)
+                    }
 
-                if operation == .purge {
-                    Toggle("Include empty build folders", isOn: $cleanUp.includeEmpty)
-                        .toggleStyle(.checkbox)
-                }
-
-                if let notice = cleanUp.notice {
-                    Label(notice, systemImage: "arrow.counterclockwise")
-                        .font(.callout)
-                        .foregroundStyle(.orange)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 460)
-                }
-
-                Button {
-                    cleanUp.preview()
-                } label: {
-                    Text("Preview").frame(minWidth: 120)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .keyboardShortcut(.defaultAction)
-                .disabled(cleanUp.isBusy)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    HonestyNote(operation: operation)
                     if operation == .clean, let headline = cleanUp.headline,
                         let checked = cleanUp.headlineCheckedAt
                     {
-                        Label(
-                            "Last preview found \(headline.totalReclaimable.formattedBytes), "
+                        Text(
+                            "Last preview found \(headline.totalReclaimable.formattedBytes) "
                                 + "\(checked.formatted(.relative(presentation: .named))). "
-                                + "Preview again before cleaning.",
-                            systemImage: "clock")
+                                + "Preview again before cleaning.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
                     }
+
+                    if let notice = cleanUp.notice {
+                        CleanUpNote(notice, symbol: "arrow.counterclockwise", tint: .orange)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 460)
+                    }
+
+                    if operation == .purge {
+                        Toggle("Include empty build folders", isOn: $cleanUp.includeEmpty)
+                            .toggleStyle(.checkbox)
+                    }
+
+                    Button {
+                        cleanUp.preview()
+                    } label: {
+                        Label("Preview", systemImage: "eye")
+                            .frame(minWidth: 140)
+                    }
+                    .buttonStyle(.glassProminent)
+                    .controlSize(.extraLarge)
+                    // Preview changes nothing, so it may answer Return.
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(cleanUp.isBusy)
+                    .padding(.top, 4)
+
+                    Text("Nothing is changed until you review and confirm.")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
                 }
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: 460, alignment: .leading)
+                .padding(.top, 28)
+
+                CleanUpCard {
+                    HonestyNote(operation: operation)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
                 if operation == .clean {
-                    RecentActivity(cleanUp: cleanUp)
-                        .frame(maxWidth: 460)
+                    CleanUpCard {
+                        RecentActivity(cleanUp: cleanUp)
+                    }
                 }
 
                 if let version = cleanUp.version {
@@ -197,30 +234,8 @@ struct CleanUpView: View {
                         .foregroundStyle(.tertiary)
                 }
             }
-            .padding(32)
-            .frame(maxWidth: .infinity)
+            .cleanUpColumn(maxWidth: 560)
         }
-    }
-
-    private func previewing(since started: Date) -> some View {
-        VStack(spacing: 14) {
-            ProgressView()
-                .controlSize(.large)
-            Text("Asking Mole what it would remove…")
-                .font(.headline)
-            TimelineView(.periodic(from: started, by: 1)) { context in
-                Text(
-                    "\(Duration.seconds(context.date.timeIntervalSince(started)).formatted(.time(pattern: .minuteSecond))) · Nothing is changed during a preview."
-                )
-                .font(.callout)
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-            }
-            Button("Stop") { cleanUp.stopPreview() }
-                .keyboardShortcut(.cancelAction)
-        }
-        .padding(32)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func failed(_ failure: MoleFailure, log: String) -> some View {
@@ -231,10 +246,12 @@ struct CleanUpView: View {
                 .textSelection(.enabled)
         } actions: {
             Button("Try Again") { cleanUp.preview() }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.glassProminent)
                 .disabled(cleanUp.isBusy)
             Button("Back") { cleanUp.reset() }
+                .buttonStyle(.glass)
         }
+        .controlSize(.large)
     }
 
     private var notInstalled: some View {
@@ -249,9 +266,11 @@ struct CleanUpView: View {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString("brew install mole", forType: .string)
             }
+            .buttonStyle(.glass)
             Button("Check Again") { cleanUp.checkInstallation() }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.glassProminent)
         }
+        .controlSize(.large)
     }
 
     // MARK: - Confirmation wording
