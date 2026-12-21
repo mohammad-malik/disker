@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Disker's own cleanup suggestions, grouped by how much scrutiny each deserves.
 ///
-/// Distinct from the Mole strip: Mole knows about system and app caches, while this works
+/// Distinct from Clean Up: Mole knows about system and app caches, while this works
 /// from the scanned tree and finds things specific to how the disk is actually laid out —
 /// a 4 GB node_modules in a project abandoned last year.
 ///
@@ -24,16 +24,39 @@ struct RecommendationsPanel: View {
     @State private var expanded: Set<String> = []
     @Environment(\.openWindow) private var openWindow
 
+    /// A review-tier item waiting on its confirmation. Safe items act on the click with ⌘Z;
+    /// these are things Disker is less sure of, so they get one sentence first.
+    @State private var pendingReview: Recommendation?
+
+    private var isAnalyzing: Bool {
+        if case .scanning = model.scanState { return true }
+        if case .loaded = model.scanState { return model.recommendationsPending }
+        return false
+    }
+
     var body: some View {
         Group {
-            if model.recommendations.isEmpty {
+            if isAnalyzing && model.recommendations.isEmpty {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("Analyzing…")
+                        .font(.headline)
+                    Text("Looking for build folders, caches and large files you no longer open.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .padding()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if model.recommendations.isEmpty {
                 ContentUnavailableView {
-                    Label("Nothing obvious to clean", systemImage: "checkmark.circle")
+                    Label("Nothing Obvious to Remove", systemImage: "checkmark.circle")
                 } description: {
                     Text(
-                        "Disker found no build artefacts or stale large files. "
-                            + "The Mole panel may still have caches to clear.")
+                        "Disker found no build folders or large files you no longer open. "
+                            + "Clean Up may still find caches and logs.")
                 } actions: {
+                    Button("Open Clean Up") { model.select(.cleanUp) }
                     if let bytes = appleIntelligenceBytes {
                         Button("Remove \(bytes.formattedBytes) of Apple Intelligence Models…") {
                             openWindow(id: DebloatWindow.id)
@@ -44,6 +67,51 @@ struct RecommendationsPanel: View {
                 list
             }
         }
+        .confirmationDialog(
+            reviewTitle, isPresented: reviewBinding, titleVisibility: .visible, presenting: pendingReview
+        ) { item in
+            Button("Move to Trash") { model.act(on: item) }
+            Button("Show in Finder") {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { item in
+            Text(item.detail + " You can put it back with ⌘Z or from the Trash.")
+        }
+    }
+
+    private var reviewTitle: String {
+        guard let item = pendingReview else { return "" }
+        return "Move \(item.title) (\(item.size.formattedBytes)) to the Trash?"
+    }
+
+    private var reviewBinding: Binding<Bool> {
+        Binding(get: { pendingReview != nil }, set: { if !$0 { pendingReview = nil } })
+    }
+
+    /// Safe items go straight to the Trash. Review items ask first.
+    private func act(on item: Recommendation) {
+        if item.tier == .review, item.action == .moveToTrash {
+            pendingReview = item
+        } else {
+            model.act(on: item)
+        }
+    }
+
+    private var summary: some View {
+        let safe = model.recommendationGroups.first { $0.tier == .safe }?.totalSize ?? 0
+        let review = model.recommendationGroups.first { $0.tier == .review }?.totalSize ?? 0
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(safe > 0 ? "\(safe.formattedBytes) can be removed safely" : "Nothing removable without a look")
+                .font(.title3.weight(.semibold))
+            Text(
+                (review > 0 ? "\(review.formattedBytes) more is worth reviewing. " : "")
+                    + "Everything goes to the Trash, so ⌘Z brings it back.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+        .monospacedDigit()
+        .padding(.vertical, 6)
     }
 
     /// The model figure when there is one worth offering. Not a tier of its own: the
@@ -56,6 +124,7 @@ struct RecommendationsPanel: View {
 
     private var list: some View {
         List {
+            Section { summary }
             if let bytes = appleIntelligenceBytes {
                 Section {
                     DebloatSuggestionRow(bytes: bytes) { openWindow(id: DebloatWindow.id) }
@@ -66,7 +135,7 @@ struct RecommendationsPanel: View {
                     ForEach(group.entries) { entry in
                         switch entry {
                         case .single(let item):
-                            RecommendationRow(item: item, model: model)
+                            RecommendationRow(item: item, model: model, act: act)
                         case .cluster(let cluster):
                             ClusterRow(
                                 cluster: cluster, model: model,
@@ -74,7 +143,7 @@ struct RecommendationsPanel: View {
                                 toggle: { toggle(cluster.id) })
                             if expanded.contains(cluster.id) {
                                 ForEach(cluster.items) { item in
-                                    RecommendationRow(item: item, model: model, nested: true)
+                                    RecommendationRow(item: item, model: model, act: act, nested: true)
                                 }
                             }
                         }
@@ -159,7 +228,7 @@ private struct ClusterRow: View {
                 .frame(width: 10)
 
             Image(systemName: cluster.symbolName)
-                .foregroundStyle(.green)
+                .foregroundStyle(cluster.tier.tint)
                 .frame(width: 20)
 
             VStack(alignment: .leading, spacing: 1) {
@@ -214,15 +283,15 @@ private struct ClusterRow: View {
 private struct RecommendationRow: View {
     let item: Recommendation
     @Bindable var model: AppModel
+    let act: (Recommendation) -> Void
     /// Set when the row is a member of an expanded family, which indents it under its group.
     var nested = false
 
     var body: some View {
         HStack(spacing: 10) {
-            if nested {
-                // Lines the member up under its group's icon rather than its chevron.
-                Spacer().frame(width: 20)
-            }
+            // Every icon sits in one column: a single row reserves the chevron's width, and a
+            // member of an open family lines its icon up under the family's title.
+            Color.clear.frame(width: nested ? 40 : 10, height: 1)
             Image(systemName: item.symbolName)
                 .foregroundStyle(tint)
                 .frame(width: 20)
@@ -233,7 +302,7 @@ private struct RecommendationRow: View {
                     .lineLimit(1)
                 // Location rather than the rationale: titles collide often, and the row
                 // carries a destructive action, so the user needs to know *which* one.
-                Text(item.displayPath)
+                Text(PathText.pretty((item.path as NSString).deletingLastPathComponent))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -252,7 +321,7 @@ private struct RecommendationRow: View {
             // every pointer movement invalidated rows, which at this list size was a large
             // part of why the view became unusable.
             Button {
-                model.act(on: item)
+                act(item)
             } label: {
                 Image(systemName: actionSymbol)
             }
@@ -263,7 +332,7 @@ private struct RecommendationRow: View {
         .padding(.vertical, 2)
         .contentShape(.rect)
         .contextMenu {
-            Button("Reveal in Finder") {
+            Button("Show in Finder") {
                 NSWorkspace.shared.activateFileViewerSelecting([
                     URL(fileURLWithPath: item.path)
                 ])
@@ -273,11 +342,11 @@ private struct RecommendationRow: View {
                 NSPasteboard.general.setString(item.path, forType: .string)
             }
             Divider()
-            Button(actionTitle, role: .destructive) { model.act(on: item) }
+            Button(actionTitle, role: .destructive) { act(item) }
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(
-            "\(item.title) in \(item.displayPath), \(item.size.formattedBytes). \(item.detail)")
+            "\(item.title) in \(PathText.pretty(item.path)), \(item.size.formattedBytes). \(item.detail)")
     }
 
     /// The row's button describes what it actually does.
@@ -287,8 +356,8 @@ private struct RecommendationRow: View {
     /// be moved into itself, which is exactly what the row used to attempt.
     private var actionTitle: String {
         switch item.action {
-        case .moveToTrash: return "Move to Trash"
-        case .emptyTrash: return "Empty the Trash"
+        case .moveToTrash: return item.tier == .review ? "Move to Trash…" : "Move to Trash"
+        case .emptyTrash: return "Empty the Trash…"
         }
     }
 
@@ -306,8 +375,14 @@ private struct RecommendationRow: View {
         }
     }
 
-    private var tint: Color {
-        switch item.tier {
+    private var tint: Color { item.tier.tint }
+}
+
+extension Recommendation.Tier {
+    /// One colour per tier, shared by single rows and collapsed families so a group never
+    /// reads as safer than its members.
+    var tint: Color {
+        switch self {
         case .safe: return .green
         case .review: return .orange
         case .informational: return .secondary

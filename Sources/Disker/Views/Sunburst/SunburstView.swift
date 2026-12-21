@@ -255,7 +255,7 @@ struct SunburstView: View {
         if let focus, focus.node !== root {
             guard let total = root?.size, total > 0 else { return nil }
             let share = Double(focus.node.size) / Double(total) * 100
-            let name = root?.name ?? "this folder"
+            let name = model.displayName(of: root) ?? "this folder"
             // Rounding a sliver to "0.0%" reads as "nothing", which is not the same as
             // "too small to show".
             return share < 0.05
@@ -263,7 +263,9 @@ struct SunburstView: View {
                 : String(format: "%.1f%% of %@", share, name)
         }
         guard let volume = model.volume else { return nil }
-        return "\(Int(volume.usedFraction * 100))% of the disk used"
+        // The figure above is what the scan found, not what the disk reports as used, so the
+        // caption says which one it is rather than putting a disk percentage under it.
+        return "found of \(volume.usedCapacity.formattedBytes) used"
     }
 
     /// Follows the pointer: the hub takes on the colour of the wedge under it, which makes
@@ -294,7 +296,7 @@ struct SunburstView: View {
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
-            Text(focus?.node.name ?? root?.name ?? "Used")
+            Text(model.displayName(of: focus?.node ?? root) ?? "Used")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)

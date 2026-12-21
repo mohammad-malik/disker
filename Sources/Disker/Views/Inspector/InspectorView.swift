@@ -4,11 +4,57 @@ import SwiftUI
 struct InspectorView: View {
     @Bindable var model: AppModel
 
-    private var focus: FileNode? {
-        model.selectedSegment?.node ?? model.hoveredSegment?.node ?? model.currentRoot
+    /// What the panel describes: the pinned selection first, then whatever is under the
+    /// pointer, then the folder the chart is centred on.
+    private var focusSegment: SunburstSegment? {
+        model.selectedSegment ?? model.hoveredSegment ?? model.currentRootSegment
     }
 
+    private var focus: FileNode? { focusSegment?.node }
+
+    private static let relativeFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .full
+        return formatter
+    }()
+
     var body: some View {
+        Group {
+            switch model.scanState {
+            case .scanning(let progress):
+                scanning(progress)
+            case .loaded:
+                details
+            case .idle, .failed:
+                ContentUnavailableView("No Scan", systemImage: "chart.pie")
+            }
+        }
+        // No width, no material. This is hosted by an `NSSplitViewItem` inspector, which
+        // supplies the column sizing and renders the panel itself.
+    }
+
+    /// While scanning there is nothing to inspect yet. A placeholder says so, rather than an
+    /// empty column with a stray divider.
+    private func scanning(_ progress: ScanProgress?) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Scanning")
+                .font(.headline)
+            ProgressView()
+                .progressViewStyle(.linear)
+            if let progress {
+                LabeledContent("Files so far", value: progress.filesScanned.formatted())
+                    .monospacedDigit()
+            }
+            Text("Details appear here when the scan finishes.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var details: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 header
@@ -16,40 +62,68 @@ struct InspectorView: View {
                     largestItems(of: focus)
                 }
                 about
-                revealButton
+                actions
                 Divider().opacity(0.5)
                 scanNotes
             }
             .padding(16)
         }
-        // No width, no material. This is hosted by an `NSSplitViewItem` inspector, which
-        // supplies the column sizing and renders the panel itself — a frame and a glass card
-        // here would have been a second material inside the first.
     }
+
+    // MARK: - Header
 
     @ViewBuilder
     private var header: some View {
         if let focus {
-            HStack(spacing: 12) {
-                Image(systemName: focus.isDirectory ? "folder.fill" : "doc.fill")
-                    .font(.system(size: 30))
-                    .foregroundStyle(
-                        (model.selectedSegment ?? model.hoveredSegment)?.category.color ?? .accentColor
-                    )
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(focus.name)
-                        .font(.title3.weight(.semibold))
-                        .lineLimit(2)
-                    HStack(spacing: 6) {
-                        Text(focus.size.formattedBytes)
-                        if let share = shareOfParent(focus) {
-                            Text(share).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 8) {
+                selectionState
+                HStack(spacing: 12) {
+                    Image(systemName: focus.isDirectory ? "folder.fill" : "doc.fill")
+                        .font(.system(size: 30))
+                        .foregroundStyle(
+                            (model.selectedSegment ?? model.hoveredSegment)?.category.color ?? .accentColor
+                        )
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.displayName(of: focus) ?? focus.name)
+                            .font(.title3.weight(.semibold))
+                            .lineLimit(2)
+                        HStack(spacing: 6) {
+                            Text(focus.size.formattedBytes)
+                            if let share = shareOfParent(focus) {
+                                Text(share).foregroundStyle(.secondary)
+                            }
                         }
+                        .font(.callout)
+                        .monospacedDigit()
                     }
-                    .font(.callout)
+                    Spacer()
                 }
-                Spacer()
             }
+        }
+    }
+
+    /// Says whether the panel is showing a pinned selection or just following the pointer.
+    /// Without this a hover and a click looked identical, and a selection could not be let go
+    /// of without clicking empty chart.
+    @ViewBuilder
+    private var selectionState: some View {
+        if model.selectedSegment != nil {
+            HStack(spacing: 6) {
+                Label("Selected", systemImage: "pin.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.tint)
+                Spacer()
+                Button("Clear") { model.selectedSegment = nil }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                    .keyboardShortcut(.escape, modifiers: [])
+                    .help("Clear the selection (Esc)")
+            }
+        } else if model.hoveredSegment != nil {
+            Text("Under the pointer · click to select")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -58,44 +132,48 @@ struct InspectorView: View {
         return String(format: "%.1f%%", Double(node.size) / Double(root.size) * 100)
     }
 
+    // MARK: - Largest items
+
+    /// The keyboard and list path into the chart: each row selects that item, a double click
+    /// opens it, and the context menu has the same actions as the chart.
     private func largestItems(of node: FileNode) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 4) {
             Text("Largest Items")
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.secondary)
+                .padding(.bottom, 4)
 
-            ForEach(Array(node.children.prefix(6).enumerated()), id: \.offset) { _, child in
-                HStack(spacing: 8) {
-                    Image(systemName: iconName(for: child))
-                        .foregroundStyle(.tint)
-                        .frame(width: 16)
-                    Text(child.name)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer(minLength: 8)
-                    Text(child.size.formattedBytes)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-                .font(.callout)
+            ForEach(Array(node.children.prefix(8).enumerated()), id: \.offset) { index, child in
+                let segment = segment(forChild: child, index: index)
+                LargestItemRow(
+                    child: child,
+                    isSelected: model.selectedSegment?.node === child,
+                    select: { model.selectFromClick(segment) },
+                    open: { if let segment { model.drillDown(into: segment) } },
+                    reveal: { if let segment { model.revealInFinder(segment) } },
+                    copyPath: { if let segment { model.copyPath(segment) } },
+                    trash: { if let segment { model.requestDeletion(of: segment) } })
             }
         }
     }
 
-    private func iconName(for node: FileNode) -> String {
-        switch node.kind {
-        case .directory: return "folder.fill"
-        case .aggregate: return "ellipsis.circle.fill"
-        case .symlink: return "arrow.turn.up.right"
-        case .file: return "doc.fill"
-        }
+    /// A segment for a child of whatever the panel is describing.
+    ///
+    /// Uses the chart's own segment when the child is drawn, so selecting from the list lights
+    /// the same wedge. Below the chart's last ring it builds one with a negative id, which the
+    /// chart never highlights, but which carries the path for Reveal, Copy and Move to Trash.
+    private func segment(forChild child: FileNode, index: Int) -> SunburstSegment? {
+        if let drawn = model.segments.first(where: { $0.node === child }) { return drawn }
+        guard let parent = focusSegment else { return nil }
+        let components = parent.components + [child.name]
+        return SunburstSegment(
+            id: -1000 - index, node: child, ring: -1, startAngle: 0, endAngle: 0,
+            category: StorageCategory.classify(components: components), components: components)
     }
 
-    /// Facts about the selected item.
-    ///
-    /// This section previously showed scan-wide statistics regardless of what was selected,
-    /// so clicking a file produced a heading with its name above numbers describing the whole
-    /// disk. Those belong to the scan, not the item, and have moved to their own section.
+    // MARK: - About
+
+    /// Facts about the selected item. Scan-wide figures live in their own section below.
     @ViewBuilder
     private var about: some View {
         if let segment = model.selectedSegment ?? model.hoveredSegment {
@@ -105,22 +183,24 @@ struct InspectorView: View {
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
 
-                detailRow("Kind", kindDescription(node))
-                detailRow("Category", segment.category.rawValue)
+                LabeledContent("Kind", value: kindDescription(node))
+                LabeledContent("Category", value: segment.category.rawValue)
 
                 if node.isDirectory {
-                    detailRow("Contains", "\(node.fileCount.formatted()) files")
+                    LabeledContent("Contains", value: "\(node.fileCount.formatted()) files")
                     if !node.children.isEmpty {
-                        detailRow("Direct items", "\(node.children.count)")
+                        LabeledContent("Direct items", value: node.children.count.formatted())
                     }
                 }
 
                 if let accessed = node.accessTime {
-                    detailRow("Last opened", relative(accessed))
+                    LabeledContent(
+                        "Last opened",
+                        value: Self.relativeFormatter.localizedString(for: accessed, relativeTo: Date()))
                 } else if node.kind == .file {
                     // Distinguishes "never opened" from "the filesystem doesn't record it",
                     // which matters because the recommendations refuse to guess either way.
-                    detailRow("Last opened", "Not recorded")
+                    LabeledContent("Last opened", value: "Not recorded")
                 }
 
                 if node.flags.contains(.deduplicated) {
@@ -153,25 +233,15 @@ struct InspectorView: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                     .padding(.top, 2)
-                Text(model.absolutePath(for: segment))
+                Text(PathText.pretty(model.absolutePath(for: segment)))
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                     .lineLimit(4)
                     .fixedSize(horizontal: false, vertical: true)
             }
-        }
-    }
-
-    private func detailRow(_ label: String, _ value: String) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Spacer(minLength: 8)
-            Text(value)
-                .font(.caption)
-                .multilineTextAlignment(.trailing)
+            .font(.callout)
+            .monospacedDigit()
         }
     }
 
@@ -186,70 +256,10 @@ struct InspectorView: View {
         }
     }
 
-    private func relative(_ date: Date) -> String {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .full
-        return formatter.localizedString(for: date, relativeTo: Date())
-    }
-
-    /// Scan-wide caveats. Kept separate from About because they describe the measurement,
-    /// not whatever happens to be selected — and each one changes how the headline total
-    /// should be read, so they stay on screen rather than in a log.
-    @ViewBuilder
-    private var scanNotes: some View {
-        if case .loaded(let result) = model.scanState {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("This Scan")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
-
-                Text(
-                    "\(result.root.fileCount.formatted()) files, scanned in "
-                        + "\(String(format: "%.1fs", result.duration))."
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-                if result.deduplicatedBytes > 0 {
-                    Text(
-                        "\(result.deduplicatedBytes.formattedBytes) shared by hardlinks or "
-                            + "clones, counted once."
-                    )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-                if result.inaccessibleCount > 0 {
-                    Label(
-                        unreadableNotice(count: result.inaccessibleCount),
-                        systemImage: "lock.fill"
-                    )
-                    .font(.caption)
-                    .foregroundStyle(model.hasFullDiskAccess ? Color.secondary : Color.orange)
-                }
-            }
-        }
-    }
-
-    /// Explains the unreadable folders in terms of something the user can act on.
-    ///
-    /// Only advise granting access when that would actually help. Once the grant is held,
-    /// what remains is root-owned system state — `/private/var/folders`, `/private/var/db`
-    /// and the like — which no amount of Full Disk Access opens, because it is guarded by
-    /// ordinary Unix permissions rather than by TCC. Telling someone who has already granted
-    /// it to go and grant it just reads as the app being broken.
-    ///
-    /// Built in pieces because the type checker gives up on the concatenated ternary.
-    private func unreadableNotice(count: Int) -> String {
-        if model.hasFullDiskAccess {
-            let opening = "\(count) folders are reserved for macOS and can't be read by any app"
-            return opening + ", so the total is slightly low. This is normal."
-        }
-        let opening = "\(count) folders could not be read — the total is a lower bound."
-        return opening + " Grant Full Disk Access for a complete picture."
-    }
+    // MARK: - Actions
 
     @ViewBuilder
-    private var revealButton: some View {
+    private var actions: some View {
         if let segment = model.selectedSegment ?? model.hoveredSegment {
             VStack(spacing: 8) {
                 Button {
@@ -266,7 +276,7 @@ struct InspectorView: View {
                 Button(role: .destructive) {
                     model.requestDeletion(of: segment)
                 } label: {
-                    Label("Move to Trash", systemImage: "trash")
+                    Label("Move to Trash…", systemImage: "trash")
                         .frame(maxWidth: .infinity)
                 }
                 .controlSize(.large)
@@ -274,6 +284,121 @@ struct InspectorView: View {
                 .disabled(segment.node.kind == .aggregate)
                 .help("Asks for confirmation first. Undo with ⌘Z.")
             }
+        }
+    }
+
+    // MARK: - Scan notes
+
+    /// Scan-wide facts. Each one changes how the headline total should be read.
+    @ViewBuilder
+    private var scanNotes: some View {
+        if case .loaded(let result) = model.scanState {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("This Scan")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+
+                LabeledContent("Files", value: result.root.fileCount.formatted())
+                LabeledContent("Time", value: String(format: "%.1f s", result.duration))
+                if result.deduplicatedBytes > 0 {
+                    LabeledContent("Shared, counted once", value: result.deduplicatedBytes.formattedBytes)
+                        .help("Hard links and APFS clones share storage. Disker counts it once.")
+                }
+                if result.inaccessibleCount > 0 {
+                    LabeledContent("Unreadable folders") {
+                        HStack(spacing: 4) {
+                            Text(result.inaccessibleCount.formatted())
+                            Image(systemName: "info.circle")
+                                .foregroundStyle(model.hasFullDiskAccess ? Color.secondary : Color.orange)
+                        }
+                    }
+                    .help(unreadableNotice(count: result.inaccessibleCount))
+                    Text(unreadableNotice(count: result.inaccessibleCount))
+                        .font(.caption)
+                        .foregroundStyle(model.hasFullDiskAccess ? Color.secondary : Color.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !model.hasFullDiskAccess {
+                        Button("Open Privacy Settings…") { model.openFullDiskAccessSettings() }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                    }
+                }
+            }
+            .font(.callout)
+            .monospacedDigit()
+        }
+    }
+
+    /// Explains the unreadable folders in terms of something the user can act on.
+    ///
+    /// Only advise granting access when that would actually help. Once the grant is held,
+    /// what remains is root-owned system state that no amount of Full Disk Access opens.
+    private func unreadableNotice(count: Int) -> String {
+        if model.hasFullDiskAccess {
+            return "Reserved for macOS and unreadable by any app, so the total is slightly low. This is normal."
+        }
+        return "The total is a lower bound. Full Disk Access gives a complete picture."
+    }
+}
+
+/// One row of Largest Items: selectable, opens on double click, and carries the chart's
+/// context menu.
+private struct LargestItemRow: View {
+    let child: FileNode
+    let isSelected: Bool
+    let select: () -> Void
+    let open: () -> Void
+    let reveal: () -> Void
+    let copyPath: () -> Void
+    let trash: () -> Void
+
+    var body: some View {
+        Button(action: select) {
+            HStack(spacing: 8) {
+                Image(systemName: iconName)
+                    .foregroundStyle(isSelected ? AnyShapeStyle(.white) : AnyShapeStyle(.tint))
+                    .frame(width: 16)
+                    .accessibilityHidden(true)
+                Text(child.name)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 8)
+                Text(child.size.formattedBytes)
+                    .foregroundStyle(isSelected ? AnyShapeStyle(.white.opacity(0.85)) : AnyShapeStyle(.secondary))
+                    .monospacedDigit()
+            }
+            .font(.callout)
+            .foregroundStyle(isSelected ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(
+                isSelected ? AnyShapeStyle(.tint) : AnyShapeStyle(.clear),
+                in: .rect(cornerRadius: 6))
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .simultaneousGesture(TapGesture(count: 2).onEnded(open))
+        .contextMenu {
+            if child.isDirectory, !child.children.isEmpty {
+                Button("Open", action: open)
+            }
+            Button("Show in Finder", action: reveal)
+            Button("Copy Path", action: copyPath)
+            Divider()
+            Button("Move to Trash…", role: .destructive, action: trash)
+                .disabled(child.kind == .aggregate)
+        }
+        .accessibilityLabel("\(child.name), \(child.size.formattedBytes)")
+        .accessibilityAddTraits(isSelected ? [.isSelected, .isButton] : .isButton)
+        .accessibilityAction(named: "Open", open)
+    }
+
+    private var iconName: String {
+        switch child.kind {
+        case .directory: return "folder.fill"
+        case .aggregate: return "ellipsis.circle.fill"
+        case .symlink: return "arrow.turn.up.right"
+        case .file: return "doc.fill"
         }
     }
 }
