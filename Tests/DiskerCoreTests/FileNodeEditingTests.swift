@@ -82,4 +82,33 @@ struct FileNodeEditingTests {
         #expect(unchanged.size == original.size)
         #expect(unchanged.fileCount == original.fileCount)
     }
+
+    @Test("Replacing a subtree updates ancestors, keeps sort order, and shares siblings")
+    func replacingSubtreeUpdatesSpineOnly() throws {
+        let original = sample()
+        let shared = try #require(original.children.first { $0.name == "shared" })
+        // Suppose `me` was rescanned after a deletion and now holds 150 bytes / 2 files.
+        let rescannedMe = FileNode(
+            name: "me", size: 150, kind: .directory,
+            children: [FileNode(name: "Docs", size: 150, kind: .directory, fileCount: 2)],
+            fileCount: 2)
+
+        let updated = try #require(original.replacingDescendant(at: ["me"], with: rescannedMe))
+
+        #expect(updated.size == 250)
+        #expect(updated.fileCount == 3)
+        #expect(updated.children.first { $0.name == "shared" } === shared)
+        #expect(updated.children.map(\.name) == ["me", "shared"])
+
+        // Growing a smaller subtree promotes it ahead of larger siblings.
+        let biggerShared = FileNode(name: "shared", size: 900, kind: .directory, fileCount: 4)
+        let promoted = try #require(updated.replacingDescendant(at: ["shared"], with: biggerShared))
+        #expect(promoted.size == 1050)
+        #expect(promoted.fileCount == 6)
+        #expect(promoted.children.map(\.name) == ["shared", "me"])
+
+        // Missing paths return nil; empty path replaces the root itself.
+        #expect(original.replacingDescendant(at: ["missing"], with: rescannedMe) == nil)
+        #expect(original.replacingDescendant(at: [], with: rescannedMe) === rescannedMe)
+    }
 }

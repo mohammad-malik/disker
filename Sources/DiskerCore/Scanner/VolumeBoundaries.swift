@@ -56,6 +56,9 @@ public struct VolumeBoundaries: Sendable {
             }
         }
 
+        let dataPrefix = "/System/Volumes/Data"
+        let scanningDataVolume = scanRoot == dataPrefix || scanRoot.hasPrefix(dataPrefix + "/")
+
         // Every mount point other than the scan root itself. Descending into these would
         // either double-count (nested volumes) or block on a slow network share.
         var buffer: UnsafeMutablePointer<statfs>?
@@ -69,6 +72,17 @@ public struct VolumeBoundaries: Sendable {
                 }
                 if !mountPoint.isEmpty, mountPoint != "/", mountPoint != scanRoot {
                     paths.insert(mountPoint)
+                    // When scanning /System/Volumes/Data, mounts reported at `/` (such as
+                    // /Volumes/External or /System/Volumes/Recovery) can also be reached
+                    // underneath the data volume prefix. Register the prefixed path as a
+                    // boundary too so traversal never crosses into them via Data.
+                    if scanningDataVolume,
+                        mountPoint != dataPrefix,
+                        !mountPoint.hasPrefix(dataPrefix + "/"),
+                        mountPoint.hasPrefix("/")
+                    {
+                        paths.insert(dataPrefix + mountPoint)
+                    }
                 }
             }
         }

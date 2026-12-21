@@ -1,14 +1,52 @@
 import Foundation
 
+private enum ThreadCachedFormatters {
+    private static let byteFormatterKey = "dev.disker.ByteCountFormatter.file"
+    private static let relativeAbbreviatedKey = "dev.disker.RelativeDateTimeFormatter.abbreviated"
+    private static let relativeFullKey = "dev.disker.RelativeDateTimeFormatter.full"
+
+    static func byteCountFormatter() -> ByteCountFormatter {
+        let dict = Thread.current.threadDictionary
+        if let cached = dict[byteFormatterKey] as? ByteCountFormatter {
+            return cached
+        }
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        formatter.allowsNonnumericFormatting = false
+        dict[byteFormatterKey] = formatter
+        return formatter
+    }
+
+    static func relativeDateFormatter(abbreviated: Bool) -> RelativeDateTimeFormatter {
+        let key = abbreviated ? relativeAbbreviatedKey : relativeFullKey
+        let dict = Thread.current.threadDictionary
+        if let cached = dict[key] as? RelativeDateTimeFormatter {
+            return cached
+        }
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = abbreviated ? .abbreviated : .full
+        dict[key] = formatter
+        return formatter
+    }
+}
+
 extension UInt64 {
     /// Decimal units, matching Finder and Mole. A user comparing Disker's numbers against
     /// "Get Info" should see the same figure, so binary units would be the wrong choice
     /// regardless of which is technically more accurate.
     public var formattedBytes: String {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
-        formatter.allowsNonnumericFormatting = false
-        return formatter.string(fromByteCount: Int64(clamping: self))
+        ThreadCachedFormatters.byteCountFormatter().string(fromByteCount: Int64(clamping: self))
+    }
+}
+
+extension Date {
+    /// Formats this date relative to `reference` using a thread-local cached formatter.
+    public func formattedRelative(
+        to reference: Date = Date(),
+        abbreviated: Bool = false
+    ) -> String {
+        ThreadCachedFormatters.relativeDateFormatter(abbreviated: abbreviated)
+            .localizedString(for: self, relativeTo: reference)
     }
 }
 
