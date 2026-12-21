@@ -109,7 +109,19 @@ struct DetailView: View {
     private var chartContent: some View {
         switch model.scanState {
         case .scanning(let progress):
-            scanningState(progress)
+            // The chart fills in as the scan streams top-level totals, so the window is
+            // useful within a second rather than after the whole walk. The spinner stays
+            // only until the first folder has been measured.
+            if let snapshot = model.provisionalSnapshot, !snapshot.root.children.isEmpty {
+                SunburstView(model: model, namespace: glassNamespace)
+                    .padding(26)
+                    .overlay(alignment: .bottom) {
+                        scanningPill(snapshot)
+                            .padding(.bottom, 14)
+                    }
+            } else {
+                scanningState(progress)
+            }
         case .failed(let message):
             ContentUnavailableView {
                 Label("Scan failed", systemImage: "exclamationmark.triangle")
@@ -127,6 +139,22 @@ struct DetailView: View {
             SunburstView(model: model, namespace: glassNamespace)
                 .padding(26)
         }
+    }
+
+    /// A quiet progress note over the live chart. Plain material, not glass: it is status,
+    /// not a control.
+    private func scanningPill(_ snapshot: AppModel.ProvisionalSnapshot) -> some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+            Text("Scanning · \(snapshot.bytesScanned.formattedBytes) found")
+                .font(.callout)
+                .monospacedDigit()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.regularMaterial, in: .capsule)
+        .accessibilityElement(children: .combine)
     }
 
     private func scanningState(_ progress: ScanProgress?) -> some View {
