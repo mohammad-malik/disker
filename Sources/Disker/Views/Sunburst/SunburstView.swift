@@ -29,28 +29,38 @@ struct SunburstView: View {
             let ringWidth = (outerRadius - innerRadius) / CGFloat(SunburstLayout.Options().maxRings)
 
             ZStack {
-                // Static base layer: depends only on `segments` / `segmentsVersion` and
-                // geometry, NEVER on hover or selection. Hovering across wedges no longer
-                // repaints hundreds of gradients on every pointer event.
-                SunburstBaseCanvas(
-                    segments: model.segments,
-                    version: model.segmentsVersion,
-                    center: center,
-                    innerRadius: innerRadius,
-                    ringWidth: ringWidth,
-                    hubOverlap: hubOverlap
-                )
-                .equatable()
+                // The rings for one folder. A new folder's rings grow out of the hub to the
+                // edge — the chart expands rather than swapping — while the old ones lift
+                // away. Scoped to the rings: the hub and the glass above them never move.
+                ZStack {
+                    ZStack {
+                        // Static base layer: depends only on `segments` / `segmentsVersion`
+                        // and geometry, NEVER on hover or selection. Hovering across wedges
+                        // no longer repaints hundreds of gradients on every pointer event.
+                        SunburstBaseCanvas(
+                            segments: model.segments,
+                            version: model.segmentsVersion,
+                            center: center,
+                            innerRadius: innerRadius,
+                            ringWidth: ringWidth,
+                            hubOverlap: hubOverlap
+                        )
+                        .equatable()
 
-                // Lightweight highlight overlay: redraws at most the 1–2 hovered/selected
-                // wedges on top of the static base canvas.
-                SunburstHighlightOverlay(
-                    model: model,
-                    center: center,
-                    innerRadius: innerRadius,
-                    ringWidth: ringWidth,
-                    hubOverlap: hubOverlap
-                )
+                        // Lightweight highlight overlay: redraws at most the 1–2
+                        // hovered/selected wedges on top of the static base canvas.
+                        SunburstHighlightOverlay(
+                            model: model,
+                            center: center,
+                            innerRadius: innerRadius,
+                            ringWidth: ringWidth,
+                            hubOverlap: hubOverlap
+                        )
+                    }
+                    .id(chartKey)
+                    .transition(ringTransition)
+                }
+                .animation(reduceMotion ? nil : .smooth(duration: 0.5), value: chartKey)
                 // All pointer handling goes through AppKit. SwiftUI's tap gestures delay a
                 // single click until the double-click interval elapses, which made every
                 // selection feel sluggish; clickCount on mouse-down has no such wait.
@@ -150,6 +160,24 @@ struct SunburstView: View {
         }
     }
 
+    /// Which folder the rings describe. Names rather than node identity, so a rescan that
+    /// rebuilds the same folder does not replay the expansion.
+    private var chartKey: String {
+        model.isScanning ? "scanning" : model.breadcrumb.map(\.name).joined(separator: "/")
+    }
+
+    /// New rings sweep outward from the hub to the rim; old ones lift away quickly, so the two
+    /// charts are never both legible at once.
+    private var ringTransition: AnyTransition {
+        guard !reduceMotion else { return .identity }
+        return .asymmetric(
+            insertion: .modifier(
+                active: RingReveal(progress: 0.3), identity: RingReveal(progress: 1)),
+            removal: .modifier(
+                active: RingLift(amount: 1), identity: RingLift(amount: 0)
+            ).animation(.easeOut(duration: 0.18)))
+    }
+
     private var accessibilitySummary: String {
         guard let root = model.displayedRoot else { return "Storage chart, no data" }
         let rootName = model.displayName(of: root) ?? root.name
@@ -224,11 +252,16 @@ struct SunburstView: View {
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
+                // Digits roll in place rather than cross-fading two strings of different
+                // widths, which slid the old figure up and to the left as it faded.
+                .contentTransition(.numericText())
+                .frame(maxWidth: .infinity)
             Text(model.displayName(of: focus?.node ?? root) ?? "Used")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity)
             // The third line is where the hub says what clicking it does. A circle of
             // figures gives no hint that it is a control at all, and the action it performs
             // now — selecting the folder being charted — has no other entry point, so the
@@ -253,6 +286,9 @@ struct SunburstView: View {
                     .minimumScaleFactor(0.7)
             }
         }
+        // Every line spans the hub's full width, so a change of text never changes a frame
+        // and the column stays on the hub's centre while it animates.
+        .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: chartKey)
         .padding(radius * 0.18)
         .frame(width: radius * 2, height: radius * 2)
         // The one tinted surface in the app. Tint is adaptive tone mapping rather than a
@@ -460,5 +496,33 @@ private enum SunburstRenderer {
             symbol.shading = .color(.white.opacity(0.95))
             context.draw(symbol, at: point)
         }
+    }
+}
+
+/// Reveals the rings from the centre outward: a circular mask that grows from the hub to past
+/// the rim, with a slight scale so the rings feel like they unfold rather than wipe.
+private struct RingReveal: ViewModifier, @preconcurrency Animatable {
+    var progress: CGFloat
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(0.94 + 0.06 * progress)
+            .mask { Circle().scale(max(progress, 0.001) * 1.06) }
+    }
+}
+
+/// The outgoing rings: a touch larger and fading, as if the chart moved past them.
+private struct RingLift: ViewModifier {
+    var amount: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(1 + 0.06 * amount)
+            .opacity(1 - amount)
     }
 }
