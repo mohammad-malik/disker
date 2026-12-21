@@ -65,6 +65,11 @@ enum Pro {
 
   static var unlocked: Bool { load().on() }
 
+  /// Disker offers the knowledge graph switch to everyone. It does not offer the rest of Pro,
+  /// including the login agent that would put the switch back, because that agent runs this
+  /// binary, which inside Disker is the whole app.
+  static var graphSwitch: Bool { true }
+
   // MARK: license
 
   enum LicenseError: LocalizedError, Equatable {

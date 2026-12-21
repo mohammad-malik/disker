@@ -14,6 +14,39 @@ index 248d6a8..626b3d2 100644
  
    func openWelcome() {
      welcomePage = 0
+diff --git a/Sources/removemacai/App/GraphViews.swift b/Sources/removemacai/App/GraphViews.swift
+index d8e3fb9..29020e4 100644
+--- a/Sources/removemacai/App/GraphViews.swift
++++ b/Sources/removemacai/App/GraphViews.swift
+@@ -218,9 +218,7 @@ struct KnowledgeGraphHero: View {
+       switch style {
+       case .stopped:
+         Text("macOS isn't building a profile of you").font(.title.weight(.bold)).fixedSize(horizontal: false, vertical: true)
+-        Text(Pro.unlocked
+-          ? "The personal knowledge graph is stopped and empty. Pro checks it at every login and stops it again if macOS turned it back on."
+-          : "The personal knowledge graph is stopped and empty. macOS may turn it back on after a restart, and only Pro stops it again.")
++        Text("The personal knowledge graph is stopped and empty. macOS may turn it back on after a restart. If it does, this page will say so and you can stop it again.")
+           .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+       case .counted:
+         let scan = info.scan ?? .init()
+@@ -272,7 +270,7 @@ struct KnowledgeGraphHero: View {
+ 
+   @ViewBuilder
+   var action: some View {
+-    if Pro.unlocked, let tweak = Tweaks.tweak(KnowledgeGraph.key) {
++    if Pro.graphSwitch, let tweak = Tweaks.tweak(KnowledgeGraph.key) {
+       Button("Stop It…") {
+         model.toggle(tweak, true)
+         model.reviewing = true
+@@ -321,7 +319,7 @@ struct KnowledgeGraphPrivacyRow: View {
+         .padding(4)
+         .frame(width: 112, height: 96)
+         .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .windowBackgroundColor)))
+-      if Pro.unlocked {
++      if Pro.graphSwitch {
+         TweakRow(tweak: tweak)
+       } else if info?.stopped == true {
+         VStack(alignment: .leading, spacing: 4) {
 diff --git a/Sources/removemacai/App/Pages.swift b/Sources/removemacai/App/Pages.swift
 index 80d9f38..0684ba5 100644
 --- a/Sources/removemacai/App/Pages.swift
@@ -87,8 +120,30 @@ index 0bd7383..cfdf49b 100644
        Text("Changed your mind? Undo in the sidebar puts everything back.")
          .font(.callout).foregroundStyle(.secondary)
        HStack(spacing: 10) {
+diff --git a/Sources/removemacai/Engine.swift b/Sources/removemacai/Engine.swift
+index 03a5ad0..5ccd554 100644
+--- a/Sources/removemacai/Engine.swift
++++ b/Sources/removemacai/Engine.swift
+@@ -298,16 +298,9 @@ enum Engine {
+         }
+         if !setLibraryHidden(false) { problems.append("could not show ~/Library") }
+       case .knowledgeGraph:
+-        // macOS turns it back on at every restart, so only Pro, which puts it back at login, offers it.
+-        guard Pro.unlocked else {
+-          problems.append(String(localized: "Stopping the personal knowledge graph is part of Pro, because macOS turns it back on at every restart and Pro puts it back. Get Pro at \(Pro.buyURL(from: "cli-knowledge-graph").absoluteString)"))
+-          continue
+-        }
++        guard Pro.graphSwitch else { continue }
+         problems += KnowledgeGraph.apply()
+         let reachable = KnowledgeGraph.access() == .ok
+-        if getuid() != 0 && !FileManager.default.fileExists(atPath: Pro.agentPath(Pro.watchLabel)) {
+-          if let failure = Pro.install(Pro.watchLabel, arguments: ["pro", "check"], weekly: false) { problems.append(failure) }
+-        }
+         // Stored as a service so versions before 1.4 can still read the journal.
+         if reachable && journal.entries[key] == nil { journal.entries[key] = .init(tweak: tweak.id, date: Date(), previous: .service(disabled: false)) }
+       }
 diff --git a/Sources/removemacai/Pro.swift b/Sources/removemacai/Pro.swift
-index 4cb9c6d..b65be51 100644
+index 4cb9c6d..649ea59 100644
 --- a/Sources/removemacai/Pro.swift
 +++ b/Sources/removemacai/Pro.swift
 @@ -14,7 +14,7 @@ enum Pro {
@@ -100,7 +155,19 @@ index 4cb9c6d..b65be51 100644
  
    /// Keys from the monthly plan. Polar revokes them when the subscription
    /// ends, so they ask to be confirmed every month.
-@@ -163,24 +163,9 @@ enum Pro {
+@@ -65,6 +65,11 @@ enum Pro {
+ 
+   static var unlocked: Bool { load().on() }
+ 
++  /// Disker offers the knowledge graph switch to everyone. It does not offer the rest of Pro,
++  /// including the login agent that would put the switch back, because that agent runs this
++  /// binary, which inside Disker is the whole app.
++  static var graphSwitch: Bool { true }
++
+   // MARK: license
+ 
+   enum LicenseError: LocalizedError, Equatable {
+@@ -163,24 +168,9 @@ enum Pro {
    }
  
    static func post(_ path: String, _ body: [String: String]) -> Result<(Int, [String: Any]), LicenseError> {
@@ -128,7 +195,7 @@ index 4cb9c6d..b65be51 100644
    }
  
    // MARK: background agents
-@@ -202,7 +187,7 @@ enum Pro {
+@@ -202,7 +192,7 @@ enum Pro {
    /// Points agents whose program is gone, such as after a Homebrew upgrade, at this one.
    static func repairAgents() {
      guard getuid() != 0, ProcessInfo.processInfo.environment["REMOVEMACAI_UNDO"] == nil else { return }

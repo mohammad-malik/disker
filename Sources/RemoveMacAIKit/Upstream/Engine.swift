@@ -298,16 +298,9 @@ enum Engine {
         }
         if !setLibraryHidden(false) { problems.append("could not show ~/Library") }
       case .knowledgeGraph:
-        // macOS turns it back on at every restart, so only Pro, which puts it back at login, offers it.
-        guard Pro.unlocked else {
-          problems.append(String(localized: "Stopping the personal knowledge graph is part of Pro, because macOS turns it back on at every restart and Pro puts it back. Get Pro at \(Pro.buyURL(from: "cli-knowledge-graph").absoluteString)"))
-          continue
-        }
+        guard Pro.graphSwitch else { continue }
         problems += KnowledgeGraph.apply()
         let reachable = KnowledgeGraph.access() == .ok
-        if getuid() != 0 && !FileManager.default.fileExists(atPath: Pro.agentPath(Pro.watchLabel)) {
-          if let failure = Pro.install(Pro.watchLabel, arguments: ["pro", "check"], weekly: false) { problems.append(failure) }
-        }
         // Stored as a service so versions before 1.4 can still read the journal.
         if reachable && journal.entries[key] == nil { journal.entries[key] = .init(tweak: tweak.id, date: Date(), previous: .service(disabled: false)) }
       }

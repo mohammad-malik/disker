@@ -218,9 +218,7 @@ struct KnowledgeGraphHero: View {
       switch style {
       case .stopped:
         Text("macOS isn't building a profile of you").font(.title.weight(.bold)).fixedSize(horizontal: false, vertical: true)
-        Text(Pro.unlocked
-          ? "The personal knowledge graph is stopped and empty. Pro checks it at every login and stops it again if macOS turned it back on."
-          : "The personal knowledge graph is stopped and empty. macOS may turn it back on after a restart, and only Pro stops it again.")
+        Text("The personal knowledge graph is stopped and empty. macOS may turn it back on after a restart. If it does, this page will say so and you can stop it again.")
           .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       case .counted:
         let scan = info.scan ?? .init()
@@ -272,7 +270,7 @@ struct KnowledgeGraphHero: View {
 
   @ViewBuilder
   var action: some View {
-    if Pro.unlocked, let tweak = Tweaks.tweak(KnowledgeGraph.key) {
+    if Pro.graphSwitch, let tweak = Tweaks.tweak(KnowledgeGraph.key) {
       Button("Stop It…") {
         model.toggle(tweak, true)
         model.reviewing = true
@@ -321,7 +319,7 @@ struct KnowledgeGraphPrivacyRow: View {
         .padding(4)
         .frame(width: 112, height: 96)
         .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .windowBackgroundColor)))
-      if Pro.unlocked {
+      if Pro.graphSwitch {
         TweakRow(tweak: tweak)
       } else if info?.stopped == true {
         VStack(alignment: .leading, spacing: 4) {
