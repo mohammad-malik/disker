@@ -77,7 +77,8 @@ struct ContentView: View {
         // toolbar button or the ⌃⌘I menu item flips the preference.
         SplitShell(
             model: model,
-            inspectorVisible: model.showsInspector && model.sectionSupportsInspector)
+            inspectorVisible: model.showsInspector && model.sectionSupportsInspector,
+            sectionSupportsInspector: model.sectionSupportsInspector)
         // The split view has to reach the top of the window for the macOS 27 sidebar to look
         // like a macOS 27 sidebar. SwiftUI lays a representable out inside the window's safe
         // area, which starts below the titlebar, so the columns began 52pt down and the
@@ -87,23 +88,20 @@ struct ContentView: View {
         // toolbar. Empty on macOS 26, where the columns are inset panels by design.
         .ignoresSafeArea(.container, edges: SystemLook.isFlushSidebar ? .top : [])
         .navigationTitle(model.volume?.name ?? "Disker")
-        .navigationSubtitle(subtitle)
+        // Isolated into its own ViewModifier so live scan progress ticks never invalidate
+        // ContentView.body or trigger SplitShell updates (S8).
+        .modifier(ScanWindowSubtitleModifier(model: model))
         .toolbar { toolbarContent }
+        .onAppear { model.markFirstFrameIfNeeded() }
         .task {
-            // Its own task: the scan and Mole's check below can take minutes, and the model
-            // figure is what makes the Debloat row worth noticing in the meantime.
+            // Its own task: the scan below can take seconds, and the model figure is what
+            // makes the Debloat row worth noticing in the meantime.
             Task { await model.loadAppleIntelligenceBytes() }
             Task { await model.checkForUpdates() }
+            // Single mount discovery + volume info refresh (S11).
             model.refreshVolumes()
-            model.refreshVolume()
-            // Show the previous scan instantly when there is one. Only walk the disk when
-            // there is nothing to show — an empty window with a "Scan" button asks the user
-            // to confirm the one thing they opened the app to do, but a three-minute spinner
-            // over numbers that barely moved since yesterday is no better.
-            if await !model.loadCachedScan() {
-                await model.scan()
-            }
-            await model.loadMoleReport()
+            // Fresh progressive scan on every launch; no full-tree plist cache (S1).
+            await model.scan()
         }
         // A cleanup run deletes the very things the cached preview was counting, so the
         // figure is re-taken once the sheet closes rather than left advertising space that
@@ -166,28 +164,6 @@ struct ContentView: View {
         }
     }
 
-    private var subtitle: String {
-        switch model.scanState {
-        case .loaded(let result):
-            // A background re-walk after a deletion. The figures on screen are already right
-            // about what was deleted, so this is a footnote rather than a spinner.
-            if model.isReconciling {
-                return "\(result.root.size.formattedBytes) · updating…"
-            }
-            // Say when the figure is stale rather than presenting cached numbers as live.
-            if let cachedAt = model.cachedAt {
-                let age = RelativeDateTimeFormatter()
-                age.unitsStyle = .abbreviated
-                return "\(result.root.size.formattedBytes) · scanned \(age.localizedString(for: cachedAt, relativeTo: Date()))"
-            }
-            return "\(result.root.size.formattedBytes) analyzed"
-        case .scanning(let progress):
-            return progress.map { "\($0.filesScanned.formatted()) files…" } ?? "Scanning…"
-        case .failed: return "Scan failed"
-        case .idle: return ""
-        }
-    }
-
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItem(placement: .navigation) {
@@ -232,16 +208,22 @@ struct ContentView: View {
         }
 
         ToolbarItem(placement: .primaryAction) {
-            Button {
-                Task {
-                    await model.scan()
-                    await model.loadMoleReport()
+            if model.isScanning {
+                Button {
+                    model.cancelScan()
+                } label: {
+                    Label("Stop", systemImage: "xmark")
                 }
-            } label: {
-                Label("Re-scan", systemImage: "arrow.clockwise")
+                .help("Stop scanning")
+                .accessibilityLabel("Stop scanning")
+            } else {
+                Button {
+                    Task { await model.scan() }
+                } label: {
+                    Label("Re-scan", systemImage: "arrow.clockwise")
+                }
+                .accessibilityLabel("Re-scan this volume")
             }
-            .accessibilityLabel("Re-scan this volume")
-            .disabled(isScanning)
         }
 
         // Separates the inspector toggle into its own glass capsule. It acts on the window's
@@ -270,8 +252,17 @@ struct ContentView: View {
     }
 
     private var isScanning: Bool {
-        if case .scanning = model.scanState { return true }
-        return false
+        model.isScanning
+    }
+}
+
+/// Observes `model.windowSubtitle` in its own view-modifier scope so scan progress updates
+/// update the window subtitle without re-evaluating `ContentView.body` or `SplitShell`.
+private struct ScanWindowSubtitleModifier: ViewModifier {
+    let model: AppModel
+
+    func body(content: Content) -> some View {
+        content.navigationSubtitle(model.windowSubtitle)
     }
 }
 
