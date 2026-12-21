@@ -17,7 +17,6 @@ struct OverviewView: View {
         if quietStatus { QuietStatus() } else { StatusHero() }
         if model.snapshot.profile.retries { OldProfileNotice() }
         if let graph { KnowledgeGraphHero(info: graph) }
-        UpdatesQuestion()
         if model.showMoreTools { tools } else { moreTools }
         SafetyCard { model.openWelcome() }
           .padding(16)

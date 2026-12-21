@@ -100,9 +100,8 @@ final class AppModel {
     if !on, let page, page != .overview, page != .intelligence, page != .changes, page != .pro { self.page = .overview }
   }
 
-  var weeklyUpdates = Updates.weekly {
-    didSet { Updates.setWeekly(weeklyUpdates) }
-  }
+  /// Disker checks for its own releases, never RemoveMacAI's, so there is no weekly check here.
+  var weeklyUpdates = false
 
   func openWelcome() {
     welcomePage = 0

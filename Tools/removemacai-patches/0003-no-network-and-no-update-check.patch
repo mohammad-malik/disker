@@ -1,0 +1,94 @@
+diff --git a/Sources/removemacai/App/AppModel.swift b/Sources/removemacai/App/AppModel.swift
+index 248d6a8..626b3d2 100644
+--- a/Sources/removemacai/App/AppModel.swift
++++ b/Sources/removemacai/App/AppModel.swift
+@@ -100,9 +100,8 @@ final class AppModel {
+     if !on, let page, page != .overview, page != .intelligence, page != .changes, page != .pro { self.page = .overview }
+   }
+ 
+-  var weeklyUpdates = Updates.weekly {
+-    didSet { Updates.setWeekly(weeklyUpdates) }
+-  }
++  /// Disker checks for its own releases, never RemoveMacAI's, so there is no weekly check here.
++  var weeklyUpdates = false
+ 
+   func openWelcome() {
+     welcomePage = 0
+diff --git a/Sources/removemacai/App/Pages.swift b/Sources/removemacai/App/Pages.swift
+index 80d9f38..0684ba5 100644
+--- a/Sources/removemacai/App/Pages.swift
++++ b/Sources/removemacai/App/Pages.swift
+@@ -17,7 +17,6 @@ struct OverviewView: View {
+         if quietStatus { QuietStatus() } else { StatusHero() }
+         if model.snapshot.profile.retries { OldProfileNotice() }
+         if let graph { KnowledgeGraphHero(info: graph) }
+-        UpdatesQuestion()
+         if model.showMoreTools { tools } else { moreTools }
+         SafetyCard { model.openWelcome() }
+           .padding(16)
+diff --git a/Sources/removemacai/App/Views.swift b/Sources/removemacai/App/Views.swift
+index 0bd7383..0e733b0 100644
+--- a/Sources/removemacai/App/Views.swift
++++ b/Sources/removemacai/App/Views.swift
+@@ -468,11 +468,6 @@ struct FinishedView: View {
+           Link("Sponsor on GitHub", destination: URL(string: "https://github.com/sponsors/omlahore")!)
+         }
+       }
+-      VStack(spacing: 2) {
+-        Toggle("Check for updates every week", isOn: Bindable(model).weeklyUpdates)
+-        Text("It asks GitHub for the latest version number and sends nothing about your Mac.")
+-          .font(.caption).foregroundStyle(.secondary)
+-      }
+       Text("Changed your mind? Undo in the sidebar puts everything back.")
+         .font(.callout).foregroundStyle(.secondary)
+       HStack(spacing: 10) {
+diff --git a/Sources/removemacai/Pro.swift b/Sources/removemacai/Pro.swift
+index 4cb9c6d..b65be51 100644
+--- a/Sources/removemacai/Pro.swift
++++ b/Sources/removemacai/Pro.swift
+@@ -14,7 +14,7 @@ enum Pro {
+   static func buyURL(from source: String) -> URL {
+     URL(string: "https://buy.polar.sh/polar_cl_Z54NOJc9JPvxDO9zsGYEZIzKMtxZ4jj2YU1KO1126Dd?utm_source=\(source)")!
+   }
+-  static var forSale: Bool { !organizationID.isEmpty }
++  static var forSale: Bool { false }
+ 
+   /// Keys from the monthly plan. Polar revokes them when the subscription
+   /// ends, so they ask to be confirmed every month.
+@@ -163,24 +163,9 @@ enum Pro {
+   }
+ 
+   static func post(_ path: String, _ body: [String: String]) -> Result<(Int, [String: Any]), LicenseError> {
+-    var request = URLRequest(url: URL(string: "https://api.polar.sh/v1/customer-portal/license-keys/\(path)")!, timeoutInterval: 20)
+-    request.httpMethod = "POST"
+-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+-    request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+-    let done = DispatchSemaphore(value: 0)
+-    var result: Result<(Int, [String: Any]), LicenseError> = .failure(.unreadable)
+-    URLSession.shared.dataTask(with: request) { data, response, error in
+-      defer { done.signal() }
+-      if let error {
+-        result = .failure(.network(error.localizedDescription))
+-        return
+-      }
+-      let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+-      let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+-      result = .success((status, json))
+-    }.resume()
+-    done.wait()
+-    return result
++    // Disker makes one network request, its own release check. Activating or confirming a
++    // key would be a second, to Polar, so Pro is not offered here and this never leaves the Mac.
++    .failure(.network(String(localized: "Disker does not contact Polar.")))
+   }
+ 
+   // MARK: background agents
+@@ -202,7 +187,7 @@ enum Pro {
+   /// Points agents whose program is gone, such as after a Homebrew upgrade, at this one.
+   static func repairAgents() {
+     guard getuid() != 0, ProcessInfo.processInfo.environment["REMOVEMACAI_UNDO"] == nil else { return }
+-    for label in [watchLabel, cleanLabel, Updates.label] {
++    for label in [watchLabel, cleanLabel] {
+       guard let plist = NSDictionary(contentsOfFile: agentPath(label)), let program = plist["ProgramArguments"] as? [String],
+         let old = program.first, !FileManager.default.fileExists(atPath: old)
+       else { continue }
