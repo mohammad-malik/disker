@@ -402,9 +402,9 @@ struct MoleWhitelistFileTests {
     }
 }
 
-// MARK: - M5: the Terminal handoff
+// MARK: - M5: Clean's optional Terminal run
 
-@Suite("Mole Terminal handoff", .serialized)
+@Suite("Mole Terminal handoff (Clean only)", .serialized)
 struct MoleHandoffTests {
 
     private func run(_ script: URL) async throws -> String {
@@ -420,9 +420,9 @@ struct MoleHandoffTests {
         _ folder: ConfigFolder, authorization: MoleAuthorization, takenAt: Date = Date()
     ) throws -> URL {
         let script = MoleHandoff.script(
-            operation: .clean, command: "print -r -- MOLE-RAN", authorization: authorization,
+            command: "print -r -- MOLE-RAN", authorization: authorization,
             takenAt: takenAt, directory: folder.url)
-        return try MoleHandoff.write(script, operation: .clean, in: folder.url)
+        return try MoleHandoff.write(script, in: folder.url)
     }
 
     @Test("The script runs Mole only if the settings files still match the preview")
@@ -467,8 +467,8 @@ struct MoleHandoffTests {
     func uniqueFiles() throws {
         let folder = try ConfigFolder()
         defer { folder.remove() }
-        let first = try MoleHandoff.write("#!/bin/zsh\n", operation: .clean, in: folder.url)
-        let second = try MoleHandoff.write("#!/bin/zsh\n", operation: .clean, in: folder.url)
+        let first = try MoleHandoff.write("#!/bin/zsh\n", in: folder.url)
+        let second = try MoleHandoff.write("#!/bin/zsh\n", in: folder.url)
         #expect(first != second)
         #expect(first.deletingLastPathComponent() != second.deletingLastPathComponent())
         let permissions = try FileManager.default.attributesOfItem(atPath: first.path)[.posixPermissions] as? Int
@@ -477,11 +477,10 @@ struct MoleHandoffTests {
 
     @Test("What Terminal says matches what Mole 1.72 does")
     func honestIntro() {
-        let clean = MoleHandoff.intro(for: .clean)
+        let clean = MoleHandoff.intro
         #expect(!clean.contains("asks before it changes anything"))
         #expect(clean.contains("permanently"))
         #expect(clean.contains("administrator session is already active"))
-        #expect(MoleHandoff.intro(for: .uninstall).contains("asks you to confirm"))
     }
 }
 
@@ -568,9 +567,11 @@ struct MolePlanTests {
 @Suite("Mole apps and run accounting")
 struct MoleAppsAndTallyTests {
 
-    @Test("Disker never offers itself, nor a name Mole would read as an option")
+    @Test("Disker never offers itself, Apple's apps, nor a name Mole would read as an option")
     func offerableApps() {
         let apps = [
+            MoleApp(name: "Safari", bundleID: "com.apple.Safari", source: "App", uninstallName: "Safari", path: "/Applications/Safari.app", sizeText: nil),
+            MoleApp(name: "Chess", bundleID: nil, source: "App", uninstallName: "Chess", path: "/System/Applications/Chess.app", sizeText: nil),
             MoleApp(name: "Disker", bundleID: "com.example.disker", source: "App", uninstallName: "Disker", path: "/Applications/Disker.app", sizeText: nil),
             MoleApp(name: "Copy", bundleID: nil, source: "App", uninstallName: "Copy", path: "/Users/alex/Build/Disker.app/", sizeText: nil),
             MoleApp(name: "Sneaky", bundleID: "x.y", source: "App", uninstallName: "--all", path: "/Applications/Sneaky.app", sizeText: nil),

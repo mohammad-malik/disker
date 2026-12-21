@@ -94,7 +94,8 @@ public enum MoleReport: Sendable, Codable {
     }
 }
 
-/// One path from a preview: a line of `clean-list.txt`, or a purge or installer candidate.
+/// One path from a preview: a line of `clean-list.txt`, a purge candidate, an installer, or
+/// a row of an uninstall plan.
 public struct MolePathEntry: Sendable, Identifiable, Hashable {
     public var id: String { section + "|" + path }
     public let section: String
@@ -103,12 +104,17 @@ public struct MolePathEntry: Sendable, Identifiable, Hashable {
     /// Set when Mole counted this path's bytes under a parent already in the list. Shown
     /// nested under that parent, and never added to a total a second time.
     public let coveredBy: String?
+    /// Uninstall: the app this row belongs to, from the plan's per-app header.
+    public let group: String?
 
-    public init(section: String, path: String, size: UInt64?, coveredBy: String? = nil) {
+    public init(
+        section: String, path: String, size: UInt64?, coveredBy: String? = nil, group: String? = nil
+    ) {
         self.section = section
         self.path = path
         self.size = size
         self.coveredBy = coveredBy
+        self.group = group
     }
 }
 
@@ -119,8 +125,6 @@ public enum MoleNote: Sendable, Hashable {
     case adminStepsSkipped
     /// Mole will empty the Trash as part of Clean, and how many items it holds.
     case emptiesTrash(items: Int?)
-    /// Only part of the list could be read (the installer selector shows one page).
-    case partialList(shown: Int, total: Int)
 }
 
 /// A complete dry run: what Mole printed, what it would remove, and the totals it claims.
@@ -135,10 +139,14 @@ public struct MolePreview: Sendable {
     public let notes: [MoleNote]
     /// Mole's output with colour codes removed, for "Show Details".
     public let log: String
+    /// Installers and Uninstall: each path Disker may remove, as it was when the preview saw
+    /// it. A path that no longer matches at run time was replaced, and is left alone.
+    public let identities: [String: FileIdentity]
 
     public init(
         operation: MoleOperation, takenAt: Date = Date(), categories: [MoleCategory],
-        paths: [MolePathEntry], summary: MoleSummary?, notes: [MoleNote], log: String
+        paths: [MolePathEntry], summary: MoleSummary?, notes: [MoleNote], log: String,
+        identities: [String: FileIdentity] = [:]
     ) {
         self.operation = operation
         self.takenAt = takenAt
@@ -147,6 +155,7 @@ public struct MolePreview: Sendable {
         self.summary = summary
         self.notes = notes
         self.log = log
+        self.identities = identities
     }
 
     /// The bytes a run would remove, preferring Mole's own headline over a sum of rows.
@@ -177,9 +186,22 @@ public struct MolePreview: Sendable {
 
 extension MolePreview {
 
-    /// A row of an uninstall plan that Mole removes, as opposed to personal data it keeps.
+    /// The sections of an uninstall plan, as Disker files Mole's rows.
+    public enum UninstallSection {
+        /// `✓` rows: the app and the leftovers that go with it.
+        public static let removed = "Files to be removed"
+        /// `System:` rows, outside the home folder: removed too, with an administrator password.
+        public static let system = "System files"
+        /// `Review only:` rows, such as package receipts. Mole lists them and leaves them.
+        public static let reviewOnly = "Left in place"
+        /// Personal data Mole keeps unless asked otherwise.
+        public static let kept = "Personal data kept"
+    }
+
+    /// A row of an uninstall plan that is removed, as opposed to one that is kept or only
+    /// shown for review.
     public static func isUninstallRemoval(_ entry: MolePathEntry) -> Bool {
-        entry.section.lowercased().contains("removed")
+        entry.section == UninstallSection.removed || entry.section == UninstallSection.system
     }
 
     /// The bytes the Review table itself lists. Clean counts each listed path once, plus

@@ -12,9 +12,17 @@ import Foundation
 /// - `installer` only offers an interactive selector.
 /// - `optimize` asks for an administrator password for most of its tasks.
 ///
-/// So Clean and Purge run inside Disker. The other three preview inside Disker and then hand
-/// the real run to Terminal, where Mole asks its own questions. Disker never answers a Mole
-/// prompt and never collects a password.
+/// So every tool finishes inside Disker, each in the way that fits:
+///
+/// - Clean and Purge run Mole itself (Purge with `--yes`, after Disker's own confirmation).
+/// - Installers: Disker finds the files by Mole's rules (`InstallerScanner`) and moves the
+///   ones the user ticks to the Trash.
+/// - Uninstall: Mole's dry run is the plan; Disker moves exactly those rows to the Trash
+///   (`RemovalPlanner`), asking macOS for an administrator only for rows that need one.
+/// - Optimize runs Mole without administrator rights, and Disker performs the few steps
+///   Mole's preview said need them through macOS's own password prompt (`AdminScript`).
+///
+/// Disker never answers a Mole prompt and never collects a password.
 public enum MoleOperation: String, CaseIterable, Identifiable, Sendable, Codable {
     case clean
     case purge
@@ -59,14 +67,15 @@ public enum MoleOperation: String, CaseIterable, Identifiable, Sendable, Codable
         }
     }
 
-    /// Whether the real run happens inside Disker. The rest hand off to Terminal.
-    public var runsInApp: Bool { self == .clean || self == .purge }
-
-    /// Whether Mole removes files for good rather than moving them to the Trash.
-    /// From Mole's README: "`clean`, `purge`, and `installer` delete permanently".
+    /// Whether the run deletes files for good rather than moving them to the Trash.
+    /// From Mole's README: "`clean`, `purge`, and `installer` delete permanently" — but
+    /// Installers here are moved to the Trash by Disker, not deleted by Mole.
     public var deletesPermanently: Bool {
-        self == .clean || self == .purge || self == .installer
+        self == .clean || self == .purge
     }
+
+    /// Whether the run is Disker moving files to the Trash rather than Mole running.
+    public var movesToTrash: Bool { self == .installer || self == .uninstall }
 
     /// Whether "Protect" means anything here. Clean and Purge both consult
     /// `~/.config/mole/whitelist` before removing a path.
@@ -97,7 +106,8 @@ public struct MoleConfiguration: Sendable, Equatable {
         return result
     }
 
-    /// Arguments for the real run inside Disker. Nil for operations that only run in Terminal.
+    /// Arguments for a real Mole run inside Disker. Nil for the tools Disker carries out
+    /// itself (Installers and Uninstall move files to the Trash without running Mole).
     public func runArguments() -> [String]? {
         switch operation {
         case .clean:
@@ -108,17 +118,19 @@ public struct MoleConfiguration: Sendable, Equatable {
             var result = ["purge", "--yes"]
             if includeEmpty { result.append("--include-empty") }
             return result
-        case .uninstall, .installer, .optimize:
+        case .optimize:
+            // Without a terminal Mole skips the steps that need an administrator and says
+            // so; Disker runs those itself, through macOS's password prompt.
+            return ["optimize"]
+        case .uninstall, .installer:
             return nil
         }
     }
 
-    /// Arguments for the Terminal handoff, where Mole asks its own questions.
+    /// Arguments for Clean's optional Terminal run, the one way to include system caches:
+    /// Mole asks for the administrator password there itself.
     public func terminalArguments() -> [String] {
-        var result = [operation.rawValue]
-        if operation == .purge, includeEmpty { result.append("--include-empty") }
-        if operation == .uninstall { result.append(contentsOf: appNames) }
-        return result
+        [operation.rawValue]
     }
 
     /// A shell command line, with every argument quoted so names with spaces survive.

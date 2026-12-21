@@ -106,19 +106,6 @@ enum MoleFixtures {
         ======================================================================
         """
 
-    static let installer172 = """
-        ○ DRY RUN MODE, No installer files will be removed
-
-
-        Select Installers to Remove [1/21] , 0B, 0 selected
-
-        ➤ ○ Alcove 1.0.3 XMac App.dmg                  12.2MB | Downloads
-          ○ BetterDisplay-v4.3.4.dmg                   23.6MB | Downloads
-          ○ Keyboard Clean Tool.zip                     624KB | Downloads
-
-        ↑↓  |  Space Select  |  Enter Confirm  |  A All  |  I Invert  |  Q Quit
-        """
-
     static let optimize172 = """
         ➤ Network Cache Refresh
           ○ DNS cache refreshed
@@ -267,9 +254,13 @@ struct MoleParserTests {
         if case .parsed = MoleOutputParser.parse("Usage: mo clean [OPTIONS]\n") {
             Issue.record("Help text must not parse as an empty preview")
         }
-        // The installer selector's highlighted row starts with the section arrow; it is an
-        // item, so it must not open a section of its own.
-        #expect(MoleOutputParser.categories(in: MoleFixtures.installer172).isEmpty)
+        // A selector's highlighted row starts with the section arrow; it is an item, so it
+        // must not open a section of its own.
+        let selector = """
+            ➤ ○ Alcove 1.0.3 XMac App.dmg                  12.2MB | Downloads
+              ○ BetterDisplay-v4.3.4.dmg                   23.6MB | Downloads
+            """
+        #expect(MoleOutputParser.categories(in: selector).isEmpty)
     }
 
     @Test("clean-list.txt: sections, sizes, and rows counted under a parent")
@@ -323,17 +314,6 @@ struct MoleParserTests {
         #expect(entries[1].size != nil)
     }
 
-    @Test("Installer selector rows, including the highlighted one")
-    func installers() {
-        let (entries, total) = MoleOutputParser.installerCandidates(in: MoleFixtures.installer172)
-        #expect(entries.map(\.path) == [
-            "Alcove 1.0.3 XMac App.dmg", "BetterDisplay-v4.3.4.dmg", "Keyboard Clean Tool.zip",
-        ])
-        #expect(entries.first?.section == "Downloads")
-        #expect(entries.last?.size == 624_000)
-        #expect(total == 21)
-    }
-
     @Test("Optimize checklist")
     func optimize() {
         let categories = MoleOutputParser.categories(in: MoleFixtures.optimize172)
@@ -348,7 +328,9 @@ struct MoleParserTests {
         #expect(entries[0].section == "Files to be removed")
         #expect(entries[0].path == "/Applications/DB Browser for SQLite.app")
         #expect(entries[0].size == 109_600_000)
+        #expect(entries[0].group == "DB Browser for SQLite")
         #expect(entries[1].section == "Personal data kept")
+        #expect(entries[1].group == nil)
         #expect(entries[1].path == "/Users/alex/Library/Preferences/net.sourceforge.sqlitebrowser.plist")
     }
 
@@ -386,19 +368,22 @@ struct MoleConfigurationTests {
         ])
         #expect(configuration.runArguments() == nil)
         #expect(
-            configuration.commandLine(arguments: configuration.terminalArguments())
-                == "mo uninstall 'Parallels Desktop' db-browser-for-sqlite")
+            configuration.commandLine(arguments: configuration.previewArguments())
+                == "mo uninstall --dry-run 'Parallels Desktop' db-browser-for-sqlite")
         #expect(MoleConfiguration.shellQuoted("it's") == "'it'\\''s'")
     }
 
-    @Test("Only Clean and Purge run inside Disker, and Purge confirms with --yes")
+    @Test("Mole runs Clean, Purge (with --yes) and Optimize; Disker carries out the rest")
     func runArguments() {
         #expect(MoleConfiguration(operation: .clean).runArguments() == ["clean"])
         #expect(MoleConfiguration(operation: .purge).runArguments() == ["purge", "--yes"])
-        #expect(MoleConfiguration(operation: .optimize).runArguments() == nil)
+        #expect(MoleConfiguration(operation: .optimize).runArguments() == ["optimize"])
         #expect(MoleConfiguration(operation: .installer).runArguments() == nil)
+        #expect(MoleConfiguration(operation: .uninstall).runArguments() == nil)
         #expect(MoleOperation.clean.deletesPermanently)
         #expect(!MoleOperation.uninstall.deletesPermanently)
+        #expect(!MoleOperation.installer.deletesPermanently)
+        #expect(MoleOperation.installer.movesToTrash && MoleOperation.uninstall.movesToTrash)
     }
 }
 

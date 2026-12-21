@@ -1,6 +1,11 @@
 import Foundation
 
-/// The `.command` file that opens a real run in Terminal.
+/// The `.command` file that opens Clean in Terminal, the one optional Terminal run left.
+///
+/// Every tool finishes inside Disker. This exists only for Clean's system caches: Mole cleans
+/// those only with an administrator password it asks for itself in a terminal, it refuses
+/// to run as root, and Disker never collects a password. So "Clean in Terminal Instead" is
+/// offered beside the in-app Clean, never in place of it.
 ///
 /// A `.command` file rather than AppleScript: opening a document in Terminal needs no
 /// Automation permission, which an earlier AppleScript handoff did and silently hung on.
@@ -14,32 +19,16 @@ import Foundation
 public enum MoleHandoff {
 
     /// What the user should know before Mole starts, said in Terminal above the command.
-    /// Checked against Mole 1.72's scripts for each command's behaviour with a terminal.
-    public static func intro(for operation: MoleOperation) -> String {
-        switch operation {
-        case .clean:
-            // clean.sh: an active admin session is adopted silently; otherwise it offers the
-            // password prompt (Enter continues, Space skips) and then deletes without asking.
-            return "Mole asks whether to include system caches, which needs your administrator "
-                + "password (Space skips them). If an administrator session is already active, it "
-                + "includes them without asking. Then it deletes everything it found permanently, "
-                + "without asking again."
-        case .purge:
-            return "Mole lists the build folders it found and asks which to delete. "
-                + "The ones you choose are deleted permanently."
-        case .uninstall:
-            return "Mole shows what it will remove and asks you to confirm before it changes "
-                + "anything. Removed apps and their files go to the Trash."
-        case .installer:
-            return "Choose installers in Mole's list. The ones you choose are deleted permanently."
-        case .optimize:
-            return "Mole asks for your administrator password, then makes its changes without "
-                + "asking again. Without the password it skips the steps that need it."
-        }
-    }
+    /// Checked against Mole 1.72's clean.sh: an active admin session is adopted silently;
+    /// otherwise it offers the password prompt (Enter continues, Space skips) and then
+    /// deletes without asking.
+    public static let intro =
+        "Mole asks whether to include system caches, which needs your administrator "
+        + "password (Space skips them). If an administrator session is already active, it "
+        + "includes them without asking. Then it deletes everything it found permanently, "
+        + "without asking again."
 
     public static func script(
-        operation: MoleOperation,
         command: String,
         authorization: MoleAuthorization,
         takenAt: Date,
@@ -57,7 +46,7 @@ public enum MoleHandoff {
             /bin/rmdir -- "${0:h}" 2>/dev/null
             clear 2>/dev/null
             print -P "%BDisker handed this to Mole.%b"
-            print -r -- \(quote(intro(for: operation)))
+            print -r -- \(quote(intro))
             print ""
 
             disker_digest() {
@@ -92,13 +81,12 @@ public enum MoleHandoff {
     /// Writes the script to a new folder of its own, so two handoffs never share a file and
     /// nothing else can have put one there first.
     public static func write(
-        _ script: String, operation: MoleOperation,
-        in base: URL = FileManager.default.temporaryDirectory
+        _ script: String, in base: URL = FileManager.default.temporaryDirectory
     ) throws -> URL {
         let folder = base.appendingPathComponent("Disker-Handoff-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(
             at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        let url = folder.appendingPathComponent("Disker Mole \(operation.title).command")
+        let url = folder.appendingPathComponent("Disker Mole Clean.command")
         guard FileManager.default.createFile(
             atPath: url.path, contents: Data(script.utf8), attributes: [.posixPermissions: 0o700])
         else {
