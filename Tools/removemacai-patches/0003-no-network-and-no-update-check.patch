@@ -27,10 +27,55 @@ index 80d9f38..0684ba5 100644
          SafetyCard { model.openWelcome() }
            .padding(16)
 diff --git a/Sources/removemacai/App/Views.swift b/Sources/removemacai/App/Views.swift
-index 0bd7383..0e733b0 100644
+index 0bd7383..cfdf49b 100644
 --- a/Sources/removemacai/App/Views.swift
 +++ b/Sources/removemacai/App/Views.swift
-@@ -468,11 +468,6 @@ struct FinishedView: View {
+@@ -18,12 +18,9 @@ struct ContentView: View {
+     .alert("The macOS update reset \(model.updateReset.count) of your settings",
+            isPresented: Binding(get: { !model.updateReset.isEmpty }, set: { if !$0 { model.updateReset = [] } })) {
+       Button("Put Them Back") { model.putBackUpdateReset() }
+-      if Pro.forSale {
+-        Button("See RemoveMacAI Pro") { model.page = .pro }
+-      }
+       Button("Not Now", role: .cancel) {}
+     } message: {
+-      Text("RemoveMacAI can put them back now. Pro puts them back by itself after every macOS update.")
++      Text("RemoveMacAI can put them back now.")
+     }
+     .task { model.checkUpdateReset() }
+     .sheet(isPresented: $model.showingWelcome) { WelcomeSheet() }
+@@ -76,11 +73,9 @@ struct Sidebar: View {
+           row(.storage)
+           row(.changes)
+         }
+-        row(.pro)
+       } else {
+         row(.intelligence, badge: model.aiPending ? Text("1") : nil)
+         row(.changes)
+-        row(.pro)
+       }
+     }
+     .listStyle(.sidebar)
+@@ -448,18 +443,6 @@ struct FinishedView: View {
+       if problems.contains(where: { $0.hasSuffix(KnowledgeGraph.needsAccess) }) {
+         Button("Open Full Disk Access Settings") { Commands.openFullDiskAccessSettings() }
+       }
+-      if problems.isEmpty && Pro.forSale && !Pro.unlocked {
+-        VStack(spacing: 6) {
+-          Text("Pro puts these settings back after every macOS update and cleans up every Sunday.")
+-            .multilineTextAlignment(.center).frame(maxWidth: 420)
+-            .fixedSize(horizontal: false, vertical: true)
+-          Button("See RemoveMacAI Pro") {
+-            model.dismissRun()
+-            model.page = .pro
+-          }
+-          .buttonStyle(.link)
+-        }
+-      }
+       if problems.isEmpty {
+         VStack(spacing: 6) {
+           Text("I make RemoveMacAI by myself in my spare time. If it was useful to you, you can sponsor it on GitHub.")
+@@ -468,11 +451,6 @@ struct FinishedView: View {
            Link("Sponsor on GitHub", destination: URL(string: "https://github.com/sponsors/omlahore")!)
          }
        }

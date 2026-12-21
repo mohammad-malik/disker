@@ -18,12 +18,9 @@ struct ContentView: View {
     .alert("The macOS update reset \(model.updateReset.count) of your settings",
            isPresented: Binding(get: { !model.updateReset.isEmpty }, set: { if !$0 { model.updateReset = [] } })) {
       Button("Put Them Back") { model.putBackUpdateReset() }
-      if Pro.forSale {
-        Button("See RemoveMacAI Pro") { model.page = .pro }
-      }
       Button("Not Now", role: .cancel) {}
     } message: {
-      Text("RemoveMacAI can put them back now. Pro puts them back by itself after every macOS update.")
+      Text("RemoveMacAI can put them back now.")
     }
     .task { model.checkUpdateReset() }
     .sheet(isPresented: $model.showingWelcome) { WelcomeSheet() }
@@ -76,11 +73,9 @@ struct Sidebar: View {
           row(.storage)
           row(.changes)
         }
-        row(.pro)
       } else {
         row(.intelligence, badge: model.aiPending ? Text("1") : nil)
         row(.changes)
-        row(.pro)
       }
     }
     .listStyle(.sidebar)
@@ -447,18 +442,6 @@ struct FinishedView: View {
       }
       if problems.contains(where: { $0.hasSuffix(KnowledgeGraph.needsAccess) }) {
         Button("Open Full Disk Access Settings") { Commands.openFullDiskAccessSettings() }
-      }
-      if problems.isEmpty && Pro.forSale && !Pro.unlocked {
-        VStack(spacing: 6) {
-          Text("Pro puts these settings back after every macOS update and cleans up every Sunday.")
-            .multilineTextAlignment(.center).frame(maxWidth: 420)
-            .fixedSize(horizontal: false, vertical: true)
-          Button("See RemoveMacAI Pro") {
-            model.dismissRun()
-            model.page = .pro
-          }
-          .buttonStyle(.link)
-        }
       }
       if problems.isEmpty {
         VStack(spacing: 6) {
