@@ -68,6 +68,7 @@ struct DiskerApp: App {
 struct ContentView: View {
     @Bindable var model: AppModel
     @Bindable var appearance: AppearanceController
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         // AppKit, not `NavigationSplitView` — see `SplitShell` for the four SwiftUI
@@ -86,16 +87,23 @@ struct ContentView: View {
         // AppKit still insets the *contents* of each column, so nothing ends up under the
         // toolbar. Empty on macOS 26, where the columns are inset panels by design.
         .ignoresSafeArea(.container, edges: SystemLook.isFlushSidebar ? .top : [])
-        .navigationTitle(model.volume?.name ?? "Disker")
+        // The title names where you are, the subtitle what you are looking at — the way
+        // Finder and Mail title their windows after the selected sidebar item.
+        .navigationTitle(model.section.title)
         .navigationSubtitle(subtitle)
         .toolbar { toolbarContent }
         .task {
-            // Its own task: the scan and Mole's check below can take minutes, and the model
-            // figure is what makes the Debloat row worth noticing in the meantime.
+            // Its own task: the scan below can take a while, and the model figure is what
+            // makes the Debloat row worth noticing in the meantime.
             Task { await model.loadAppleIntelligenceBytes() }
             Task { await model.checkForUpdates() }
             model.refreshVolumes()
             model.refreshVolume()
+            // The last Clean Up figure, read from disk. Mole itself is never run at launch.
+            model.cleanUp.loadCachedHeadline()
+            // Full Disk Access is settled before the first walk, so the scan does not stall
+            // behind a privacy prompt per protected folder.
+            await model.prepareForFirstScan()
             // Show the previous scan instantly when there is one. Only walk the disk when
             // there is nothing to show — an empty window with a "Scan" button asks the user
             // to confirm the one thing they opened the app to do, but a three-minute spinner
@@ -103,15 +111,19 @@ struct ContentView: View {
             if await !model.loadCachedScan() {
                 await model.scan()
             }
-            await model.loadMoleReport()
         }
-        // A cleanup run deletes the very things the cached preview was counting, so the
-        // figure is re-taken once the sheet closes rather than left advertising space that
-        // has already been freed.
-        .sheet(isPresented: $model.showingMoleSheet, onDismiss: {
-            Task { await model.invalidateMoleReport() }
-        }) {
-            MoleCleanupSheet(model: model)
+        // Where people land after granting access in System Settings.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshFullDiskAccess()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            model.cleanUp.terminateForQuit()
+        }
+        // Announced once when a scan finishes, not on every progress tick.
+        .onChange(of: isScanning) { wasScanning, scanning in
+            guard wasScanning, !scanning, case .loaded(let result) = model.scanState else { return }
+            AccessibilityNotification.Announcement(
+                "Scan finished. \(result.root.size.formattedBytes) analyzed.").post()
         }
         .confirmationDialog(
             "Move to Trash?",
@@ -167,6 +179,11 @@ struct ContentView: View {
     }
 
     private var subtitle: String {
+        let status = scanStatus
+        return status.isEmpty ? model.volumeDisplayName : "\(model.volumeDisplayName) · \(status)"
+    }
+
+    private var scanStatus: String {
         switch model.scanState {
         case .loaded(let result):
             // A background re-walk after a deletion. The figures on screen are already right
@@ -182,7 +199,7 @@ struct ContentView: View {
             }
             return "\(result.root.size.formattedBytes) analyzed"
         case .scanning(let progress):
-            return progress.map { "\($0.filesScanned.formatted()) files…" } ?? "Scanning…"
+            return progress.map { "Scanning · \($0.filesScanned.formatted()) files" } ?? "Scanning…"
         case .failed: return "Scan failed"
         case .idle: return ""
         }
@@ -224,24 +241,36 @@ struct ContentView: View {
                 Button("Refresh Disks") { model.refreshVolumes() }
             } label: {
                 Label(
-                    model.selectedVolume?.name ?? "Disk",
+                    model.volumeDisplayName,
                     systemImage: model.selectedVolume?.symbolName ?? "internaldrive")
             }
             .menuIndicator(.visible)
-            .accessibilityLabel("Choose which disk to analyze")
+            .help("Analyzing \(model.volumeDisplayName). Choose another disk.")
+            .accessibilityLabel("Choose which disk to analyze, currently \(model.volumeDisplayName)")
+            .disabled(isScanning)
         }
 
         ToolbarItem(placement: .primaryAction) {
-            Button {
-                Task {
-                    await model.scan()
-                    await model.loadMoleReport()
+            // Re-scan and Stop share a place, the way Safari's reload becomes stop while a
+            // page loads: one is only ever meaningful when the other is not.
+            if isScanning {
+                Button {
+                    model.cancelScan()
+                } label: {
+                    Label("Stop", systemImage: "xmark")
                 }
-            } label: {
-                Label("Re-scan", systemImage: "arrow.clockwise")
+                .help("Stop scanning (⌘.)")
+                .accessibilityLabel("Stop scanning")
+            } else {
+                Button {
+                    Task { await model.scan() }
+                } label: {
+                    Label("Re-scan", systemImage: "arrow.clockwise")
+                }
+                .help("Scan this disk again (⌘R)")
+                .accessibilityLabel("Re-scan this disk")
+                .disabled(model.cleanUp.isRunning)
             }
-            .accessibilityLabel("Re-scan this volume")
-            .disabled(isScanning)
         }
 
         // Separates the inspector toggle into its own glass capsule. It acts on the window's
@@ -254,7 +283,7 @@ struct ContentView: View {
 
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.9)) {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.9)) {
                         model.showsInspector.toggle()
                     }
                 } label: {
@@ -285,13 +314,35 @@ struct SettingsView: View {
             Section("Appearance") {
                 Picker("Theme", selection: $appearance.mode) {
                     ForEach(AppearanceMode.allCases) { mode in
-                        Label(mode.label, systemImage: mode.symbolName).tag(mode)
+                        Text(mode.label).tag(mode)
                     }
                 }
-                .pickerStyle(.inline)
+                .pickerStyle(.segmented)
                 Text("The app icon follows the same setting.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            Section("Scan & Privacy") {
+                LabeledContent("Full Disk Access") {
+                    HStack(spacing: 6) {
+                        Image(systemName: accessSymbol)
+                            .foregroundStyle(accessColor)
+                            .accessibilityHidden(true)
+                        Text(accessText)
+                    }
+                }
+                if model.fullDiskAccess != .granted {
+                    HStack {
+                        Text("Without it, Mail, Messages, Safari and other protected folders are left out of the total.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("Open Privacy Settings…") { model.openFullDiskAccessSettings() }
+                    }
+                }
+                LabeledContent("Analyzing", value: model.volumeDisplayName)
             }
 
             Section("Updates") {
@@ -303,19 +354,34 @@ struct SettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             }
-
-            Section("Disk") {
-                LabeledContent("Analyzing", value: model.selectedVolume?.name ?? "—")
-                LabeledContent("Path", value: model.scanRoot)
-                Text(
-                    "Disker analyzes the data volume. The sealed system volume is a separate "
-                        + "~12 GB of macOS that cannot be modified or reclaimed."
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
         }
         .formStyle(.grouped)
-        .frame(width: 460, height: 500)
+        .frame(width: 480)
+        .fixedSize(horizontal: false, vertical: true)
+        .onAppear { model.refreshFullDiskAccess() }
+    }
+
+    private var accessText: String {
+        switch model.fullDiskAccess {
+        case .granted: return "On"
+        case .denied: return "Off"
+        case .unknown: return "Couldn't check"
+        }
+    }
+
+    private var accessSymbol: String {
+        switch model.fullDiskAccess {
+        case .granted: return "checkmark.circle.fill"
+        case .denied: return "xmark.circle.fill"
+        case .unknown: return "questionmark.circle.fill"
+        }
+    }
+
+    private var accessColor: Color {
+        switch model.fullDiskAccess {
+        case .granted: return .green
+        case .denied: return .orange
+        case .unknown: return .secondary
+        }
     }
 }

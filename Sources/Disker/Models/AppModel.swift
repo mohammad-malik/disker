@@ -18,7 +18,9 @@ final class AppModel {
     enum Section: Hashable, Identifiable {
         case overview
         case recommendations
-        case mole
+        /// Mole's cleanup tools, as a native page. Called "Clean Up" rather than "Mole":
+        /// people know what they want done, not the name of the tool doing it.
+        case cleanUp
         /// A top-level folder from the scan, opened as its own view.
         case location(String)
 
@@ -26,7 +28,7 @@ final class AppModel {
             switch self {
             case .overview: return "overview"
             case .recommendations: return "recommendations"
-            case .mole: return "mole"
+            case .cleanUp: return "cleanUp"
             case .location(let name): return "location:\(name)"
             }
         }
@@ -35,24 +37,58 @@ final class AppModel {
             switch self {
             case .overview: return "Storage Overview"
             case .recommendations: return "Recommendations"
-            case .mole: return "Mole"
+            case .cleanUp: return "Clean Up"
             case .location(let name): return name
             }
         }
 
         var symbolName: String {
             switch self {
-            case .overview: return "chart.pie.fill"
+            case .overview: return "chart.pie"
             case .recommendations: return "sparkles"
-            case .mole: return "wand.and.sparkles"
-            case .location: return "folder.fill"
+            case .cleanUp: return "wand.and.sparkles"
+            case .location: return "folder"
             }
         }
 
-        static var fixed: [Section] { [.overview, .recommendations, .mole] }
+        static var overviewSection: [Section] { [.overview, .recommendations] }
     }
 
     var section: Section = .overview
+
+    /// Moves to a section the way the sidebar does.
+    ///
+    /// Choosing Storage Overview always returns the chart to the top of the disk. The chart is
+    /// shared with the Locations rows, so without this a drill made under "Users" would still
+    /// be showing when the user asked for the whole disk.
+    func select(_ newSection: Section) {
+        section = newSection
+        switch newSection {
+        case .overview:
+            if drillPath.count > 1 { drillUp(to: 0) }
+        case .location(let name):
+            openLocation(named: name)
+        case .cleanUp:
+            cleanUp.reloadConfigFiles()
+        case .recommendations:
+            break
+        }
+    }
+
+    /// The scan root's name for people: "Macintosh HD" rather than the data volume's
+    /// "Data", which is an implementation detail of how macOS splits the boot disk.
+    var volumeDisplayName: String {
+        if let name = selectedVolume?.name, !name.isEmpty { return name }
+        return volume?.name ?? "Disk"
+    }
+
+    /// A node's name as the window should show it: the volume's friendly name for the scan
+    /// root, the folder's own name for everything else.
+    func displayName(of node: FileNode?) -> String? {
+        guard let node else { return nil }
+        if let root = drillPath.first, node === root { return volumeDisplayName }
+        return node.name
+    }
     /// The inspector is collapsible; the chart is the point of the window and deserves the
     /// space on a laptop display.
     ///
@@ -70,27 +106,20 @@ final class AppModel {
     var sectionSupportsInspector: Bool {
         switch section {
         case .overview, .location: return true
-        case .recommendations, .mole: return false
+        case .recommendations, .cleanUp: return false
         }
     }
 
-    let moleSession = MoleSession()
-    var moleConfiguration = MoleConfiguration()
-
-    /// Whether the Mole sheet is showing the terminal rather than the options form.
-    ///
-    /// Lives here rather than in the sheet's `@State` because runs can start from outside the
-    /// sheet's own buttons — "Manage whitelist" launches one while the options form is on
-    /// screen. As sheet-local state it never flipped, so the whitelist editor started
-    /// invisibly behind the form and the button looked broken.
-    var moleShowingTerminal = false
-    var scanState: ScanState = .idle
+    /// The Clean Up page: Mole's previews, runs and lists. Shared with the sidebar badge and
+    /// the overview strip, so all three describe the same preview.
+    let cleanUp = CleanUpModel()
+    var scanState: ScanState = .idle {
+        // Recommendations from the previous scan describe a disk that is being re-read, so
+        // the panel says "Analyzing…" until the new ones arrive rather than showing either
+        // the old list or "nothing to clean".
+        didSet { if case .scanning = scanState { recommendationsPending = true } }
+    }
     var volume: VolumeInfo?
-    var moleReport: MoleReport?
-    var isLoadingMole = false
-    /// When the displayed Mole preview was taken, if it came from cache rather than a run
-    /// just now. Shown alongside the figure so a day-old number is never mistaken for live.
-    var moleCheckedAt: Date?
     /// Apple Intelligence models on disk, from RemoveMacAI. Nil until asked, and when Apple's
     /// asset service does not answer — in which case nothing advertises a figure.
     var appleIntelligenceBytes: UInt64?
@@ -145,8 +174,13 @@ final class AppModel {
     }
 
     var recommendations: [Recommendation] = [] {
-        didSet { recommendationGroups = RecommendationGroup.group(recommendations) }
+        didSet {
+            recommendationGroups = RecommendationGroup.group(recommendations)
+            recommendationsPending = false
+        }
     }
+    /// True from the start of a scan until its recommendations have been worked out.
+    private(set) var recommendationsPending = true
     /// Grouped once on assignment, so the view never re-derives it while scrolling.
     private(set) var recommendationGroups: [RecommendationGroup] = []
     /// Whether the grant is currently held. Starts optimistic so a launch showing a cached
@@ -157,7 +191,79 @@ final class AppModel {
     /// whenever that scan happened to be taken — which could be days earlier, and was simply
     /// the `true` default on a fresh launch.
     var hasFullDiskAccess = true
-    var showingAccessSheet = false
+    /// Granted, denied, or not determinable — the last is not treated as granted.
+    private(set) var fullDiskAccess: FullDiskAccess.Status = .unknown
+
+    enum AccessSheetMode {
+        /// Before the first scan, so protected folders are not walked into blind.
+        case onboarding
+        /// After a scan that could not read some folders.
+        case afterScan
+    }
+    var accessSheetMode: AccessSheetMode = .afterScan
+    var showingAccessSheet = false {
+        didSet {
+            // Once someone has chosen to scan without access, the after-scan explanation is
+            // not shown again on every scan. The inspector and Settings still say so.
+            if showingAccessSheet, accessSheetMode == .afterScan,
+                UserDefaults.standard.bool(forKey: Self.scansWithoutAccessKey)
+            {
+                showingAccessSheet = false
+            }
+        }
+    }
+    /// Remembers "Scan Without Access" across launches.
+    static let scansWithoutAccessKey = "ScansWithoutFullDiskAccess"
+    private var onboardingContinuation: CheckedContinuation<Void, Never>?
+
+    /// Re-reads the grant. Called on launch and whenever the app comes back to the front,
+    /// which is where people land after flipping the switch in System Settings.
+    func refreshFullDiskAccess() {
+        fullDiskAccess = FullDiskAccess.status
+        hasFullDiskAccess = fullDiskAccess == .granted
+        // Granted while the onboarding sheet waited: carry straight on to the scan.
+        if fullDiskAccess == .granted, onboardingContinuation != nil {
+            finishOnboarding(scanWithoutAccess: false)
+        }
+    }
+
+    /// Holds the first scan until Full Disk Access is settled.
+    ///
+    /// Without the grant, walking into Desktop, Documents and Downloads raises a system
+    /// prompt per folder, and the scan waits on each one. Asking first, with an explanation,
+    /// is the difference between one decision and five surprise dialogs.
+    func prepareForFirstScan() async {
+        refreshFullDiskAccess()
+        guard fullDiskAccess != .granted,
+            !UserDefaults.standard.bool(forKey: Self.scansWithoutAccessKey)
+        else { return }
+        accessSheetMode = .onboarding
+        showingAccessSheet = true
+        await withCheckedContinuation { continuation in
+            onboardingContinuation = continuation
+        }
+    }
+
+    func finishOnboarding(scanWithoutAccess: Bool) {
+        if scanWithoutAccess {
+            UserDefaults.standard.set(true, forKey: Self.scansWithoutAccessKey)
+        }
+        showingAccessSheet = false
+        accessSheetMode = .afterScan
+        let continuation = onboardingContinuation
+        onboardingContinuation = nil
+        continuation?.resume()
+    }
+
+    /// Asks the running scan to stop.
+    ///
+    /// A stub on this branch: the scanner's cooperative cancellation is implemented
+    /// separately, and replaces this body. It records the request so that work has
+    /// something to read.
+    func cancelScan() {
+        scanCancellationRequested = true
+    }
+    private(set) var scanCancellationRequested = false
     /// Surfaced inline rather than as a modal alert — a failed delete is information,
     /// not a decision the user has to stop and make.
     var lastError: String?
@@ -166,7 +272,6 @@ final class AppModel {
     let undoManager = UndoManager()
 
     private let scanner = VolumeScanner()
-    private let mole = MoleClient()
 
     /// Volumes offered in the disk picker.
     var availableVolumes: [Volume] = []
@@ -178,7 +283,6 @@ final class AppModel {
     /// almost nothing they care about.
     var scanRoot: String { selectedVolume?.path ?? "/System/Volumes/Data" }
 
-    var showingMoleSheet = false
     /// Pending deletion awaiting confirmation, shown in a dialog before anything moves.
     var pendingDeletion: (path: String, name: String, size: UInt64, components: [String])?
     private var reconcileTask: Task<Void, Never>?
@@ -562,21 +666,6 @@ final class AppModel {
         NSPasteboard.general.setString(path, forType: .string)
     }
 
-    /// Shows the last preview immediately, and only asks Mole again when it has gone stale.
-    ///
-    /// `mole clean --dry-run` takes about 98 seconds — longer than scanning the whole disk —
-    /// and this used to run on every launch, which is why the bar read "Checking with Mole…"
-    /// for a minute and a half while competing with the scan that had just started. Mole
-    /// offers no faster way to ask, so the only lever is how often it is asked.
-    func loadMoleReport() async {
-        if let entry = MoleReportCache.shared.load() {
-            moleReport = entry.report
-            moleCheckedAt = entry.checkedAt
-            guard entry.isStale else { return }
-        }
-        await refreshMoleReport()
-    }
-
     /// Re-reads the Apple Intelligence model size. Cheap enough to ask on launch, and asked
     /// again when the Debloat window closes, since deleting the models is what it is for.
     func loadAppleIntelligenceBytes() async {
@@ -597,60 +686,9 @@ final class AppModel {
         availableUpdate = await ReleaseCheck.fetch(current: current)
     }
 
-    /// Asks Mole again regardless of what is cached.
-    ///
-    /// The existing figure deliberately stays on screen while this runs. Blanking it would
-    /// trade a slightly old number for no number at all, for a minute and a half.
-    func refreshMoleReport() async {
-        isLoadingMole = true
-        defer { isLoadingMole = false }
-        guard let report = try? await mole.dryRun() else { return }
-        moleReport = report
-        moleCheckedAt = Date()
-        MoleReportCache.shared.save(report)
-    }
-
-    /// Drops the cached preview after a real cleanup, since Mole has just deleted the very
-    /// things it was counting. Refreshing in the background keeps the bar from sitting on a
-    /// figure that is now certainly wrong.
-    func invalidateMoleReport() async {
-        MoleReportCache.shared.clear()
-        moleCheckedAt = nil
-        await refreshMoleReport()
-    }
-
-    /// Opens the in-app cleanup terminal.
-    ///
-    /// This replaced an AppleScript handoff that asked Terminal.app to run `mole clean`.
-    /// That call requires Automation permission; without it it blocks indefinitely, which
-    /// is why the button appeared to open a terminal and then do nothing. Running Mole on a
-    /// pty inside Disker needs no cross-app permission and keeps the user in one window,
-    /// while still showing every confirmation Mole asks for.
-    func launchMoleCleanup() {
-        showingMoleSheet = true
-    }
-
-    /// Opens one of Mole's own configuration screens (whitelist, project paths) in the
-    /// embedded terminal. These are interactive editors; reimplementing them in Disker would
-    /// mean writing to Mole's config format behind its back.
-    func runMoleSettings(argument: String) {
-        moleSession.runRaw(
-            arguments: [moleConfiguration.operation.rawValue, argument],
-            label: moleConfiguration.operation)
-        moleShowingTerminal = true
-        showingMoleSheet = true
-    }
-
-    func chooseExternalVolume() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.directoryURL = URL(fileURLWithPath: "/Volumes")
-        panel.prompt = "Choose"
-        if panel.runModal() == .OK, let url = panel.url {
-            moleConfiguration.externalVolumePath = url.path
-        }
+    /// Opens the Clean Up page.
+    func openCleanUp() {
+        select(.cleanUp)
     }
 
     /// Jumps the chart to a top-level folder.

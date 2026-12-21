@@ -1,0 +1,419 @@
+import AppKit
+import DiskerCore
+import SwiftUI
+
+/// The Clean Up page: Mole's tools as a native workspace.
+///
+/// Every operation follows the same steps — Preview, Review, Confirm, Run, Done — and never
+/// skips one. A failed or stopped preview leads back to the start, never to a run, and the
+/// destructive button only exists on the Review step of a successful preview taken in the
+/// last fifteen minutes.
+///
+/// Content layer, so standard materials throughout; nothing here is glass.
+struct CleanUpView: View {
+    @Bindable var model: AppModel
+    @Bindable var cleanUp: CleanUpModel
+
+    @State private var editingList: MoleListEditor.Kind?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(.background)
+        .onAppear {
+            cleanUp.reloadConfigFiles()
+            if cleanUp.version == nil { cleanUp.checkInstallation() }
+        }
+        .onChange(of: cleanUp.operation) { _, operation in
+            if operation == .uninstall { cleanUp.loadApps() }
+        }
+        .sheet(item: $editingList) { kind in
+            MoleListEditor(cleanUp: cleanUp, kind: kind)
+        }
+        .alert(
+            confirmationTitle, isPresented: $cleanUp.confirmingRun,
+            presenting: cleanUp.runnablePreview
+        ) { _ in
+            Button(confirmationButton, role: .destructive) { cleanUp.run() }
+            Button("Cancel", role: .cancel) {}
+        } message: { preview in
+            Text(confirmationMessage(preview))
+        }
+        .alert(handoffTitle, isPresented: $cleanUp.confirmingHandoff) {
+            Button("Open Terminal") { cleanUp.handOffToTerminal() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(handoffMessage)
+        }
+        .alert(
+            "Couldn't finish",
+            isPresented: .init(
+                get: { cleanUp.lastError != nil }, set: { if !$0 { cleanUp.lastError = nil } })
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(cleanUp.lastError ?? "")
+        }
+    }
+
+    // MARK: - Header
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            Picker("Tool", selection: $cleanUp.operation) {
+                ForEach(MoleOperation.allCases) { operation in
+                    Text(operation.title).tag(operation)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            .disabled(cleanUp.isRunning)
+
+            Spacer(minLength: 8)
+
+            Menu {
+                Button("Protected Locations…") { editingList = .whitelist }
+                Button("Project Folders…") { editingList = .purgePaths }
+                Divider()
+                Link("About Mole", destination: URL(string: "https://github.com/tw93/mole")!)
+            } label: {
+                Label("Mole Settings", systemImage: "ellipsis.circle")
+            }
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Protected locations and project folders")
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+    }
+
+    // MARK: - Content
+
+    @ViewBuilder
+    private var content: some View {
+        if !cleanUp.isInstalled {
+            notInstalled
+        } else {
+            switch cleanUp.phase {
+            case .idle:
+                if cleanUp.operation == .uninstall {
+                    UninstallAppsView(cleanUp: cleanUp)
+                } else {
+                    start
+                }
+            case .previewing(let started):
+                previewing(since: started)
+            case .review(let preview):
+                CleanUpReview(model: model, cleanUp: cleanUp, preview: preview)
+            case .running(let progress):
+                CleanUpRunning(cleanUp: cleanUp, progress: progress)
+            case .done(let outcome):
+                CleanUpDone(model: model, cleanUp: cleanUp, outcome: outcome)
+            case .failed(let failure, let log):
+                failed(failure, log: log)
+            }
+        }
+    }
+
+    private var start: some View {
+        let operation = cleanUp.operation
+        return ScrollView {
+            VStack(spacing: 18) {
+                Image(systemName: operation.symbolName)
+                    .font(.system(size: 44, weight: .light))
+                    .foregroundStyle(.tint)
+                    .accessibilityHidden(true)
+                VStack(spacing: 6) {
+                    Text(operation.title)
+                        .font(.title2.weight(.semibold))
+                    Text(operation.summary)
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+
+                if operation == .purge {
+                    Toggle("Include empty build folders", isOn: $cleanUp.includeEmpty)
+                        .toggleStyle(.checkbox)
+                }
+
+                Button {
+                    cleanUp.preview()
+                } label: {
+                    Text("Preview").frame(minWidth: 120)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .keyboardShortcut(.defaultAction)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HonestyNote(operation: operation)
+                    if operation == .clean, let headline = cleanUp.headline,
+                        let checked = cleanUp.headlineCheckedAt
+                    {
+                        Label(
+                            "Last preview found \(headline.totalReclaimable.formattedBytes), "
+                                + "\(checked.formatted(.relative(presentation: .named))). "
+                                + "Preview again before cleaning.",
+                            systemImage: "clock")
+                    }
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: 460, alignment: .leading)
+
+                if operation == .clean {
+                    RecentActivity(cleanUp: cleanUp)
+                        .frame(maxWidth: 460)
+                }
+
+                if let version = cleanUp.version {
+                    Text("Powered by Mole \(version)")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(32)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func previewing(since started: Date) -> some View {
+        VStack(spacing: 14) {
+            ProgressView()
+                .controlSize(.large)
+            Text("Asking Mole what it would remove…")
+                .font(.headline)
+            TimelineView(.periodic(from: started, by: 1)) { context in
+                Text(
+                    "\(Duration.seconds(context.date.timeIntervalSince(started)).formatted(.time(pattern: .minuteSecond))) · Nothing is changed during a preview."
+                )
+                .font(.callout)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+            }
+            Button("Stop") { cleanUp.stopPreview() }
+                .keyboardShortcut(.cancelAction)
+        }
+        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func failed(_ failure: MoleFailure, log: String) -> some View {
+        ContentUnavailableView {
+            Label(failure.title, systemImage: "exclamationmark.triangle")
+        } description: {
+            Text(failure.message)
+                .textSelection(.enabled)
+        } actions: {
+            Button("Try Again") { cleanUp.preview() }
+                .buttonStyle(.borderedProminent)
+            Button("Back") { cleanUp.reset() }
+        }
+    }
+
+    private var notInstalled: some View {
+        ContentUnavailableView {
+            Label("Mole isn't installed", systemImage: "shippingbox")
+        } description: {
+            Text(
+                "Clean Up uses Mole, a free command-line tool, for caches, project files and "
+                    + "app removal. Install it with Homebrew, then check again.")
+        } actions: {
+            Button("Copy Install Command") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString("brew install mole", forType: .string)
+            }
+            Button("Check Again") { cleanUp.checkInstallation() }
+                .buttonStyle(.borderedProminent)
+        }
+    }
+
+    // MARK: - Confirmation wording
+
+    private var confirmationTitle: String {
+        guard let preview = cleanUp.runnablePreview else { return "" }
+        let bytes = reviewedBytes(preview).formattedBytes
+        switch preview.operation {
+        case .clean: return "Permanently delete \(bytes) of caches and logs?"
+        case .purge: return "Permanently delete \(preview.paths.count) build folders (\(bytes))?"
+        default: return ""
+        }
+    }
+
+    private var confirmationButton: String {
+        "Delete Permanently"
+    }
+
+    private func reviewedBytes(_ preview: MolePreview) -> UInt64 {
+        let protectedBytes = preview.paths
+            .filter { $0.coveredBy == nil && MoleConfigFile.matches(path: $0.path, entries: cleanUp.whitelist) }
+            .reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }
+        let total = preview.reclaimableBytes
+        return total > protectedBytes ? total - protectedBytes : 0
+    }
+
+    private func confirmationMessage(_ preview: MolePreview) -> String {
+        var lines: [String] = []
+        switch preview.operation {
+        case .clean:
+            lines.append("Mole deletes these files permanently. They don't go to the Trash, and this can't be undone.")
+            if preview.notes.contains(where: { if case .emptiesTrash = $0 { return true } else { return false } }) {
+                lines.append("Mole also empties your Trash. Protect the Trash in the list if you want to keep it.")
+            }
+            if preview.notes.contains(.adminStepsSkipped) {
+                lines.append("System caches are skipped, because they need an administrator password.")
+            }
+        case .purge:
+            lines.append("Mole deletes these folders permanently. Your projects' tools can rebuild them, but they don't go to the Trash.")
+            lines.append("Mole skips projects you worked on recently.")
+        default:
+            break
+        }
+        lines.append("Protected locations are always skipped.")
+        return lines.joined(separator: "\n\n")
+    }
+
+    private var handoffTitle: String {
+        switch cleanUp.operation {
+        case .uninstall:
+            let count = cleanUp.selectedApps.count
+            return count == 1 ? "Uninstall \(cleanUp.selectedApps[0].name) in Terminal?" : "Uninstall \(count) apps in Terminal?"
+        case .installer: return "Choose installers to remove in Terminal?"
+        case .optimize: return "Optimize in Terminal?"
+        case .clean: return "Clean in Terminal, including system caches?"
+        case .purge: return "Remove project files in Terminal?"
+        }
+    }
+
+    private var handoffMessage: String {
+        let command = cleanUp.terminalCommand()
+        switch cleanUp.operation {
+        case .uninstall:
+            return "Mole asks you to confirm in Terminal before it removes anything, and lets you choose whether to keep personal data. Removed apps and their files go to the Trash.\n\n\(command)"
+        case .installer:
+            return "Mole lists the installers in Terminal for you to pick from. The ones you choose are deleted permanently, not moved to the Trash.\n\n\(command)"
+        case .optimize:
+            return "Most optimizations need your administrator password, which Mole asks for in Terminal. Disker never handles your password.\n\n\(command)"
+        case .clean:
+            return "Mole asks for your administrator password in Terminal to include system caches. Files are deleted permanently, and the Trash is emptied unless you protected it.\n\n\(command)"
+        case .purge:
+            return "Mole lets you choose which build folders to delete. They are deleted permanently.\n\n\(command)"
+        }
+    }
+}
+
+/// What the operation will actually do with files, said before anything runs.
+struct HonestyNote: View {
+    let operation: MoleOperation
+
+    var body: some View {
+        switch operation {
+        case .clean:
+            Label(
+                "Clean deletes files permanently and empties the Trash, unless you protect it. "
+                    + "System caches need an administrator password, so Disker skips them.",
+                systemImage: "exclamationmark.triangle")
+        case .purge:
+            Label(
+                "Build folders are deleted permanently. Your project tools can rebuild them. "
+                    + "Mole skips projects you worked on recently.",
+                systemImage: "exclamationmark.triangle")
+        case .uninstall:
+            Label(
+                "You review the plan here, then Mole asks you to confirm in Terminal. "
+                    + "Removed apps go to the Trash.",
+                systemImage: "info.circle")
+        case .installer:
+            Label(
+                "You preview the list here, then choose what to remove in Terminal. "
+                    + "Installers are deleted permanently.",
+                systemImage: "info.circle")
+        case .optimize:
+            Label(
+                "You preview the changes here, then Mole runs them in Terminal, where it asks "
+                    + "for your administrator password.",
+                systemImage: "info.circle")
+        }
+    }
+}
+
+/// Mole's past runs, loaded only when opened: listing them runs Mole, and nothing on this
+/// page runs Mole without being asked.
+private struct RecentActivity: View {
+    @Bindable var cleanUp: CleanUpModel
+    @State private var isExpanded = false
+
+    var body: some View {
+        DisclosureGroup("Recent Activity", isExpanded: $isExpanded) {
+            if cleanUp.history.isEmpty {
+                Text("No cleanups recorded yet.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 4)
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(cleanUp.history) { session in
+                        HStack {
+                            Text(session.command.capitalized)
+                            Text(session.startDate?.formatted(date: .abbreviated, time: .shortened) ?? session.startedAt)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("\(session.items) items")
+                                .foregroundStyle(.secondary)
+                            Text(session.size.formattedBytes)
+                                .frame(minWidth: 70, alignment: .trailing)
+                        }
+                        .font(.callout)
+                        .monospacedDigit()
+                    }
+                }
+                .padding(.top, 4)
+            }
+        }
+        .onChange(of: isExpanded) { _, expanded in
+            if expanded { Task { await cleanUp.loadHistory() } }
+        }
+    }
+}
+
+/// Mole's own output, for anyone who wants it. Behind a disclosure so it never stands in for
+/// the native view, selectable so it can be copied into a bug report.
+struct MoleLogDisclosure: View {
+    let log: String
+    @State private var isExpanded = false
+
+    var body: some View {
+        DisclosureGroup("Show Details", isExpanded: $isExpanded) {
+            ScrollView {
+                Text(log.isEmpty ? "Mole hasn't printed anything yet." : log)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+            }
+            .frame(height: 200)
+            .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+        }
+    }
+}
+
+/// Paths the way Finder people read them: `~` for the home folder, and no
+/// `/System/Volumes/Data` in front of it.
+enum PathText {
+    static func pretty(_ path: String) -> String {
+        var value = path
+        let dataPrefix = "/System/Volumes/Data"
+        if value.hasPrefix(dataPrefix + "/") { value = String(value.dropFirst(dataPrefix.count)) }
+        let home = NSHomeDirectory()
+        if value == home { return "~" }
+        if value.hasPrefix(home + "/") { return "~" + value.dropFirst(home.count) }
+        return value
+    }
+}

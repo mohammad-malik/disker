@@ -37,23 +37,22 @@ struct DiskerCommands: Commands {
         }
 
         CommandMenu("Scan") {
-            Button("Re-scan Volume") {
-                Task {
-                    await model.scan()
-                    await model.loadMoleReport()
-                }
+            Button("Re-scan Disk") {
+                Task { await model.scan() }
             }
             .keyboardShortcut("r", modifiers: .command)
+            .disabled(isScanning || model.cleanUp.isRunning)
 
-            Button("Check Mole for Cleanup") {
-                Task { await model.loadMoleReport() }
+            Button("Stop Scanning") {
+                model.cancelScan()
             }
-            .keyboardShortcut("m", modifiers: [.command, .shift])
+            .keyboardShortcut(".", modifiers: .command)
+            .disabled(!isScanning)
 
             Divider()
 
-            Button("Clean with Mole…") {
-                model.launchMoleCleanup()
+            Button("Clean Up…") {
+                model.openCleanUp()
             }
             .keyboardShortcut("k", modifiers: [.command, .shift])
 
@@ -66,6 +65,15 @@ struct DiskerCommands: Commands {
         }
 
         CommandMenu("Navigate") {
+            Button("Storage Overview") { model.select(.overview) }
+                .keyboardShortcut("1", modifiers: .command)
+            Button("Recommendations") { model.select(.recommendations) }
+                .keyboardShortcut("2", modifiers: .command)
+            Button("Clean Up") { model.select(.cleanUp) }
+                .keyboardShortcut("3", modifiers: .command)
+
+            Divider()
+
             Button("Go Up") {
                 model.drillUp(to: max(0, model.drillPath.count - 2))
             }
@@ -121,7 +129,7 @@ struct DiskerCommands: Commands {
             Divider()
 
             // Disabled where there is nothing to inspect. Without the check this offered
-            // "Hide Details" in Recommendations and Mole and toggled a preference whose
+            // "Hide Details" in Recommendations and Clean Up and toggled a preference whose
             // effect those sections immediately suppress — the menu claimed to have done
             // something the window never reflected.
             Button(model.showsInspector ? "Hide Details" : "Show Details") {
@@ -138,5 +146,10 @@ struct DiskerCommands: Commands {
             }
             .keyboardShortcut("s", modifiers: [.command, .control])
         }
+    }
+
+    private var isScanning: Bool {
+        if case .scanning = model.scanState { return true }
+        return false
     }
 }

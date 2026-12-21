@@ -1,47 +1,84 @@
 import Foundation
 
-public struct MoleItem: Sendable, Identifiable, Codable {
-    public let id = UUID()
-    public let name: String
-    public let size: UInt64
+/// How Mole marks a line, which decides whether it counts toward what will be removed.
+///
+/// Mole 1.72 prints several kinds of row under each section and only one of them is cleaned.
+/// Summing them all is how a "13.42 GB" OrbStack data folder that Mole merely *mentions* would
+/// end up in a reclaimable total.
+public enum MoleItemKind: String, Sendable, Codable {
+    /// `○` (1.72) or `→` (1.43): removed by a real run.
+    case cleanable
+    /// `◎`: flagged for the user to look at; Mole leaves it alone.
+    case review
+    /// `⊙`: a hint, such as a large folder or a separate command to run. Never removed.
+    case info
+}
 
-    public init(name: String, size: UInt64) {
+public struct MoleItem: Sendable, Identifiable, Codable, Hashable {
+    public var id: String { name + "|" + (detail ?? "") }
+    public let name: String
+    /// Bytes, when Mole printed a size. Zero for rows such as "npm cache · would clean".
+    public let size: UInt64
+    public let kind: MoleItemKind
+    /// What followed the name, e.g. "11 items" or "review before removing".
+    public let detail: String?
+
+    public init(name: String, size: UInt64, kind: MoleItemKind = .cleanable, detail: String? = nil) {
         self.name = name
         self.size = size
+        self.kind = kind
+        self.detail = detail
     }
 
-    /// `id` is a fresh identity for SwiftUI's benefit, not part of the data, so it is left
-    /// out of the encoding. It also could not be decoded into a `let` that already has an
-    /// initialiser — listing it here would only produce a warning and a useless field.
     private enum CodingKeys: String, CodingKey {
-        case name, size
+        case name, size, kind, detail
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decode(String.self, forKey: .name)
+        size = try container.decode(UInt64.self, forKey: .size)
+        kind = try container.decodeIfPresent(MoleItemKind.self, forKey: .kind) ?? .cleanable
+        detail = try container.decodeIfPresent(String.self, forKey: .detail)
     }
 }
 
-public struct MoleCategory: Sendable, Identifiable, Codable {
-    public let id = UUID()
+public struct MoleCategory: Sendable, Identifiable, Codable, Hashable {
+    public var id: String { name }
     public let name: String
     public let items: [MoleItem]
 
-    public var totalSize: UInt64 { items.reduce(0) { $0 &+ $1.size } }
+    /// Only what a real run removes.
+    public var totalSize: UInt64 {
+        items.filter { $0.kind == .cleanable }.reduce(0) { $0 &+ $1.size }
+    }
 
     public init(name: String, items: [MoleItem]) {
         self.name = name
         self.items = items
     }
+}
 
-    private enum CodingKeys: String, CodingKey {
-        case name, items
+/// The headline figure Mole prints at the end of a run, e.g.
+/// "Potential space: 1.03GB · 84 items" or "Would free approximately: 4.42GB | Items: 52".
+public struct MoleSummary: Sendable, Codable, Hashable {
+    public let bytes: UInt64
+    public let itemCount: Int?
+    /// Mole appends `+` when some sizes could not be measured, so the figure is a lower bound.
+    public let isLowerBound: Bool
+
+    public init(bytes: UInt64, itemCount: Int?, isLowerBound: Bool = false) {
+        self.bytes = bytes
+        self.itemCount = itemCount
+        self.isLowerBound = isLowerBound
     }
 }
 
-/// Outcome of a Mole dry run.
+/// Outcome of a Mole clean preview, as cached and shown outside the Clean Up page.
 ///
-/// `unparseable` is a first-class result rather than an error because Mole's output is a
-/// human-facing TUI, not a stable API. If a future version changes its formatting, showing
-/// "couldn't read Mole's output" is correct; inventing a reclaimable-space figure from a
-/// half-matched parse would be worse than showing nothing, since the number drives a
-/// destructive decision.
+/// `unparseable` is a first-class result rather than an error: Mole's output is meant for
+/// people, not programs, and a changed format must read as "couldn't read it" rather than as
+/// an invented reclaimable figure in front of a destructive button.
 public enum MoleReport: Sendable, Codable {
     case parsed(categories: [MoleCategory], totalReclaimable: UInt64)
     case unparseable(reason: String)
@@ -54,5 +91,84 @@ public enum MoleReport: Sendable, Codable {
     public var totalReclaimable: UInt64 {
         if case .parsed(_, let total) = self { return total }
         return 0
+    }
+}
+
+/// One path from a preview: a line of `clean-list.txt`, or a purge or installer candidate.
+public struct MolePathEntry: Sendable, Identifiable, Hashable {
+    public var id: String { section + "|" + path }
+    public let section: String
+    public let path: String
+    public let size: UInt64?
+    /// Set when Mole counted this path's bytes under a parent already in the list. Shown
+    /// nested under that parent, and never added to a total a second time.
+    public let coveredBy: String?
+
+    public init(section: String, path: String, size: UInt64?, coveredBy: String? = nil) {
+        self.section = section
+        self.path = path
+        self.size = size
+        self.coveredBy = coveredBy
+    }
+}
+
+/// Something the user should know before running, read out of Mole's own words.
+public enum MoleNote: Sendable, Hashable {
+    /// System-level steps need an administrator password and Mole skips them when it is run
+    /// without a terminal.
+    case adminStepsSkipped
+    /// Mole will empty the Trash as part of Clean, and how many items it holds.
+    case emptiesTrash(items: Int?)
+    /// Only part of the list could be read (the installer selector shows one page).
+    case partialList(shown: Int, total: Int)
+}
+
+/// A complete dry run: what Mole printed, what it would remove, and the totals it claims.
+public struct MolePreview: Sendable {
+    public let operation: MoleOperation
+    public let takenAt: Date
+    /// Rows from Mole's output, by section.
+    public let categories: [MoleCategory]
+    /// Concrete paths, where Mole lists them.
+    public let paths: [MolePathEntry]
+    public let summary: MoleSummary?
+    public let notes: [MoleNote]
+    /// Mole's output with colour codes removed, for "Show Details".
+    public let log: String
+
+    public init(
+        operation: MoleOperation, takenAt: Date = Date(), categories: [MoleCategory],
+        paths: [MolePathEntry], summary: MoleSummary?, notes: [MoleNote], log: String
+    ) {
+        self.operation = operation
+        self.takenAt = takenAt
+        self.categories = categories
+        self.paths = paths
+        self.summary = summary
+        self.notes = notes
+        self.log = log
+    }
+
+    /// The bytes a run would remove, preferring Mole's own headline over a sum of rows.
+    public var reclaimableBytes: UInt64 {
+        if let summary { return summary.bytes }
+        let fromPaths = paths.filter { $0.coveredBy == nil }.reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }
+        let fromRows = categories.reduce(UInt64(0)) { $0 &+ $1.totalSize }
+        return max(fromPaths, fromRows)
+    }
+
+    public var itemCount: Int {
+        summary?.itemCount ?? max(paths.filter { $0.coveredBy == nil }.count,
+            categories.reduce(0) { $0 + $1.items.filter { $0.kind == .cleanable }.count })
+    }
+
+    /// Nothing to do. Distinct from a failure: a clean Mac is a real answer.
+    public var isEmpty: Bool {
+        reclaimableBytes == 0 && paths.isEmpty
+            && !categories.contains { $0.items.contains { $0.kind == .cleanable } }
+    }
+
+    public var report: MoleReport {
+        .parsed(categories: categories, totalReclaimable: reclaimableBytes)
     }
 }

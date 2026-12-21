@@ -19,15 +19,52 @@ import SwiftUI
 struct BreadcrumbBar: View {
     @Bindable var model: AppModel
     let namespace: Namespace.ID
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// Deep drills keep the disk, an overflow menu, and the last two folders. A path eight
+    /// capsules long pushed the legend off the bar and truncated every name to an ellipsis.
+    private static let maximumVisible = 4
 
     var body: some View {
+        let count = model.breadcrumb.count
         HStack(spacing: 12) {
-            ForEach(Array(model.breadcrumb.enumerated()), id: \.offset) { index, node in
-                crumb(node: node, index: index)
+            if count > Self.maximumVisible {
+                crumb(node: model.breadcrumb[0], index: 0)
+                overflowMenu(hidden: 1..<(count - 2))
+                ForEach((count - 2)..<count, id: \.self) { index in
+                    crumb(node: model.breadcrumb[index], index: index)
+                }
+            } else {
+                ForEach(Array(model.breadcrumb.enumerated()), id: \.offset) { index, node in
+                    crumb(node: node, index: index)
+                }
             }
-            Spacer(minLength: 0)
         }
-        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: model.breadcrumb.count)
+        .animation(
+            reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.85),
+            value: model.breadcrumb.count)
+    }
+
+    private func overflowMenu(hidden: Range<Int>) -> some View {
+        Menu {
+            ForEach(hidden.reversed(), id: \.self) { index in
+                Button(model.breadcrumb[index].name) { model.drillUp(to: index) }
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .contentShape(.capsule)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .floatingGlass(in: Capsule(), interactive: true)
+        .glassEffectID("crumb-overflow", in: namespace)
+        .help("Folders between \(model.volumeDisplayName) and here")
+        .accessibilityLabel("More folders in the path")
     }
 
     @ViewBuilder
@@ -45,7 +82,7 @@ struct BreadcrumbBar: View {
                     Image(systemName: model.selectedVolume?.symbolName ?? "internaldrive")
                         .font(.system(size: 11, weight: .semibold))
                 }
-                Text(node.name)
+                Text(index == 0 ? model.volumeDisplayName : node.name)
                     .font(isCurrent ? .headline : .subheadline)
                     .lineLimit(1)
                     // Ancestors truncate before the folder you are actually looking at does.
@@ -73,6 +110,69 @@ struct BreadcrumbBar: View {
         }
         .help(path)
         .accessibilityLabel(
-            isCurrent ? "\(node.name), current folder" : "Go to \(node.name)")
+            isCurrent
+                ? "\(model.displayName(of: node) ?? node.name), current folder"
+                : "Go to \(model.displayName(of: node) ?? node.name)")
+    }
+}
+
+/// The bar across the top of the chart: where you are on the left, what the colours mean on
+/// the right, laid out together so neither runs into the other.
+///
+/// The path is measured first and keeps what it needs; the legend gets the rest and shows as
+/// many whole entries as fit, then folds into a single "Legend" button on narrow windows.
+struct ChartTopBar: View {
+    @Bindable var model: AppModel
+    let namespace: Namespace.ID
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            BreadcrumbBar(model: model, namespace: namespace)
+                .layoutPriority(1)
+            Spacer(minLength: 0)
+            if model.currentRoot != nil, !model.legendTotals.isEmpty {
+                ViewThatFits(in: .horizontal) {
+                    ForEach(
+                        Array(stride(from: model.legendTotals.count, through: 3, by: -1)), id: \.self
+                    ) { count in
+                        CategoryLegend(totals: Array(model.legendTotals.prefix(count)))
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .fixedSize()
+                            .floatingGlass(in: Capsule())
+                    }
+                    CompactLegend(totals: model.legendTotals)
+                }
+            }
+        }
+    }
+}
+
+/// The legend folded into one control, for windows too narrow to show it inline.
+private struct CompactLegend: View {
+    let totals: [CategoryTotal]
+
+    var body: some View {
+        Menu {
+            ForEach(totals) { entry in
+                Text("\(entry.category.rawValue) — \(entry.size.formattedBytes)")
+            }
+        } label: {
+            HStack(spacing: 4) {
+                ForEach(totals.prefix(4)) { entry in
+                    Circle().fill(entry.category.color).frame(width: 8, height: 8)
+                }
+                Text("Legend").font(.subheadline)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .contentShape(.capsule)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .floatingGlass(in: Capsule(), interactive: true)
+        .accessibilityLabel("Chart legend")
     }
 }

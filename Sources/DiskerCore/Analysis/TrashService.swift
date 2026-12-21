@@ -139,27 +139,62 @@ public enum TrashService {
 
 /// Detects whether the app holds Full Disk Access.
 ///
-/// This matters more than it looks. Without the grant a non-sandboxed app does not get a
-/// permission prompt — protected directories simply return `EPERM`, the scan completes, and
-/// the reported total is quietly tens of gigabytes short with nothing on screen to explain
-/// why. Detecting it lets the app say so instead of showing a confidently wrong number.
+/// This matters more than it looks. Without the grant a non-sandboxed app gets no single
+/// permission prompt: Mail, Messages and Safari data simply return `EPERM`, and Desktop,
+/// Documents and Downloads each raise their own prompt while the scan waits on it. Knowing
+/// first lets the app ask once, before scanning, instead.
 public enum FullDiskAccess {
 
-    /// Readable only with the grant, and reading it triggers no prompt.
-    private static var probePath: String {
-        NSHomeDirectory() + "/Library/Application Support/com.apple.TCC/TCC.db"
+    public enum Status: Sendable, Equatable {
+        case granted
+        case denied
+        /// None of the probes could say either way. Not treated as granted: the old check
+        /// read a missing probe file as a grant, and on macOS 27.3 that file is missing, so
+        /// the explanation never appeared and the first scan stalled behind privacy prompts.
+        case unknown
     }
 
-    public static var isGranted: Bool {
-        let fd = open(probePath, O_RDONLY)
-        if fd >= 0 {
-            close(fd)
-            return true
-        }
-        // ENOENT would mean the probe file is missing rather than blocked, so only a
-        // permission error counts as "not granted".
-        return errno != EPERM && errno != EACCES
+    /// Locations readable only with the grant, none of which raises a prompt when opened.
+    /// Tried in order; a missing one says nothing and the next is tried.
+    static func probePaths(home: String = NSHomeDirectory()) -> [String] {
+        [
+            home + "/Library/Safari",
+            home + "/Library/Mail",
+            home + "/Library/Messages",
+            home + "/Library/Application Support/com.apple.TCC/TCC.db",
+            "/Library/Application Support/com.apple.TCC/TCC.db",
+        ]
     }
+
+    public static var status: Status {
+        status(probing: probePaths())
+    }
+
+    static func status(probing paths: [String]) -> Status {
+        var sawDenial = false
+        for path in paths {
+            let descriptor = open(path, O_RDONLY | O_NONBLOCK)
+            if descriptor >= 0 {
+                close(descriptor)
+                return .granted
+            }
+            switch errno {
+            case EPERM:
+                // The sandbox's answer for a privacy-protected location: TCC said no.
+                sawDenial = true
+            case EACCES:
+                // Ordinary Unix permissions, which Full Disk Access does not lift — so this
+                // is no evidence either way, except under the user's own home folder.
+                if path.hasPrefix(NSHomeDirectory()) { sawDenial = true }
+            default:
+                continue
+            }
+        }
+        return sawDenial ? .denied : .unknown
+    }
+
+    /// Kept for callers that only need yes or no. Unknown counts as no.
+    public static var isGranted: Bool { status == .granted }
 
     /// Deep link to the exact Settings pane, so the user is not left hunting for it.
     public static let settingsURL = URL(

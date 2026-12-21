@@ -1,36 +1,62 @@
 import Foundation
 
-/// Parses the (ANSI-stripped) output of `mole clean --dry-run`.
+/// Reads Mole's (ANSI-stripped) output.
 ///
-/// The grammar, as emitted by Mole 1.43.1:
+/// Mole prints for people, and its symbols changed between versions. 1.43.1:
 ///
 ///     ➤ User essentials
 ///       → User app cache 111 items, 913.6MB dry
-///       → Darwin user temp files, 142 old items, 0B dry
 ///
-/// Sections start with `➤`, items with `→`. Each item ends with a size and the word `dry`.
+/// 1.72.0:
 ///
-/// This is scraping a human-facing TUI, so every rule below is written to fail closed:
-/// anything that does not match is skipped, and a run that yields no categories at all is
-/// reported as unparseable rather than as "0 bytes reclaimable" — the latter would be
-/// indistinguishable from a genuinely clean system.
-enum MoleOutputParser {
+///     ➤ User essentials
+///       ○ User app cache · 11 items, 638.3MB dry
+///       ◎ Stale login item · ~/Library/LaunchAgents/x.plist · review before removing
+///       ⊙ OrbStack data · 13.42GB · ~/Library/Group Containers/…
+///     Potential space: 1.03GB · 84 items
+///
+/// Only `○` and `→` rows are removed by a real run; `◎` and `⊙` are things Mole points at and
+/// leaves alone, so they are kept but never summed. Every rule fails closed: a line that does
+/// not match is skipped, and output with no sections at all is reported as unreadable rather
+/// than as "0 bytes", which would look exactly like a clean Mac.
+public enum MoleOutputParser {
+
+    /// Section headers. `➤` in both tested versions; the others are what Mole has used for
+    /// the same arrow in other builds and what a terminal font may substitute.
+    public static let sectionMarkers: Set<Character> = ["➤", "▸", "▶", "›", "❯"]
 
     private static let sizePattern = try! NSRegularExpression(
-        pattern: "([0-9]+(?:\\.[0-9]+)?)\\s*(TB|GB|MB|KB|B)\\b")
+        pattern: "([0-9]+(?:\\.[0-9]+)?)\\s*(TB|GB|MB|KB|kB|B)(\\+)?(?![A-Za-z])")
 
     /// Trailing item counts such as "111 items" or "142 old items".
     private static let trailingCountPattern = try! NSRegularExpression(
         pattern: "\\s+[0-9]+\\s+(old\\s+)?items?$")
 
-    static func parse(_ output: String) -> MoleReport {
+    private static let countPattern = try! NSRegularExpression(
+        pattern: "([0-9][0-9,]*)\\s+items?")
+
+    // MARK: - Clean and Optimize
+
+    /// Parses the sectioned output of `clean` and `optimize`.
+    public static func parse(_ output: String) -> MoleReport {
+        let categories = categories(in: output)
+        guard !categories.isEmpty else {
+            return .unparseable(
+                reason: "Disker couldn't read Mole's preview. Updating Mole usually fixes this.")
+        }
+        let total = summary(in: output)?.bytes
+            ?? categories.reduce(UInt64(0)) { $0 &+ $1.totalSize }
+        return .parsed(categories: categories, totalReclaimable: total)
+    }
+
+    public static func categories(in output: String) -> [MoleCategory] {
         var categories: [MoleCategory] = []
         var currentName: String?
         var currentItems: [MoleItem] = []
+        var sawSection = false
 
         func flush() {
             guard let name = currentName else { return }
-            // Sections with nothing reclaimable are dropped: an empty card is noise.
             if !currentItems.isEmpty {
                 categories.append(MoleCategory(name: name, items: currentItems))
             }
@@ -40,56 +66,293 @@ enum MoleOutputParser {
 
         for rawLine in output.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard let first = line.first else { continue }
 
-            if line.hasPrefix("➤") {
+            if sectionMarkers.contains(first) {
+                let rest = String(line.dropFirst()).trimmingCharacters(in: .whitespaces)
+                // The installer selector puts the same arrow in front of the highlighted row,
+                // which is an item, not a section.
+                if let next = rest.first, itemKind(for: next) != nil { continue }
                 flush()
-                currentName = String(line.dropFirst()).trimmingCharacters(in: .whitespaces)
-            } else if line.hasPrefix("→"), currentName != nil {
-                let body = String(line.dropFirst()).trimmingCharacters(in: .whitespaces)
-                if let item = parseItem(body), item.size > 0 {
-                    currentItems.append(item)
-                }
+                currentName = rest
+                sawSection = true
+                continue
+            }
+            guard currentName != nil, let kind = itemKind(for: first) else { continue }
+            let body = String(line.dropFirst()).trimmingCharacters(in: .whitespaces)
+            if body.isEmpty || body.hasPrefix("Nothing to") { continue }
+            if let item = parseItem(body, kind: kind) {
+                currentItems.append(item)
             }
         }
         flush()
-
-        guard !categories.isEmpty else {
-            return .unparseable(
-                reason: "No recognisable sections in Mole's output. "
-                    + "Its format may have changed since version \(MoleClient.verifiedVersion).")
-        }
-
-        let total = categories.reduce(UInt64(0)) { $0 &+ $1.totalSize }
-        return .parsed(categories: categories, totalReclaimable: total)
+        return sawSection ? categories : []
     }
 
-    private static func parseItem(_ body: String) -> MoleItem? {
-        let range = NSRange(body.startIndex..<body.endIndex, in: body)
-        let matches = sizePattern.matches(in: body, options: [], range: range)
-        // The size is the last measurement on the line; earlier numbers are item counts.
-        guard let match = matches.last,
-            let valueRange = Range(match.range(at: 1), in: body),
-            let unitRange = Range(match.range(at: 2), in: body),
-            let value = Double(body[valueRange])
-        else { return nil }
+    static func itemKind(for symbol: Character) -> MoleItemKind? {
+        switch symbol {
+        case "○", "→", "✓": return .cleanable
+        case "◎": return .review
+        case "⊙": return .info
+        default: return nil
+        }
+    }
 
-        let size = bytes(value: value, unit: String(body[unitRange]))
+    private static func parseItem(_ body: String, kind: MoleItemKind) -> MoleItem? {
+        // 1.72 separates the name from the rest with " · ". 1.43 used commas.
+        let name: String
+        let rest: String
+        if let separator = body.range(of: " · ") {
+            name = String(body[..<separator.lowerBound])
+            rest = String(body[separator.upperBound...])
+        } else {
+            var head = body.split(separator: ",", maxSplits: 1).first.map(String.init) ?? body
+            head = head.trimmingCharacters(in: .whitespaces)
+            let range = NSRange(head.startIndex..<head.endIndex, in: head)
+            // Strip a trailing count, and the size too when the line has no comma at all
+            // ("Apple Python cache 5.1MB dry" in 1.43).
+            head = trailingCountPattern.stringByReplacingMatches(
+                in: head, options: [], range: range, withTemplate: "")
+            if let sizeMatch = sizePattern.firstMatch(
+                in: head, range: NSRange(head.startIndex..<head.endIndex, in: head)),
+                let matchRange = Range(sizeMatch.range, in: head)
+            {
+                head = String(head[..<matchRange.lowerBound])
+            }
+            name = head.trimmingCharacters(in: .whitespaces)
+            rest = String(body.dropFirst(min(body.count, name.count)))
+        }
 
-        // Everything before the first comma is the label; strip any trailing item count.
-        var name = body.split(separator: ",", maxSplits: 1).first.map(String.init) ?? body
-        name = name.trimmingCharacters(in: .whitespaces)
-        let nameRange = NSRange(name.startIndex..<name.endIndex, in: name)
-        name = trailingCountPattern.stringByReplacingMatches(
-            in: name, options: [], range: nameRange, withTemplate: "")
-        name = name.trimmingCharacters(in: .whitespaces)
+        let trimmedName = name.trimmingCharacters(in: .whitespaces)
+        guard !trimmedName.isEmpty else { return nil }
 
-        return name.isEmpty ? nil : MoleItem(name: name, size: size)
+        // Only a cleanable row's size is an amount Mole would remove; an info row's size is
+        // just a fact about something it noticed.
+        let size = lastSize(in: rest)?.bytes ?? 0
+        return MoleItem(
+            name: trimmedName, size: size, kind: kind, detail: cleanedDetail(rest))
+    }
+
+    private static let drySizePattern = try! NSRegularExpression(
+        pattern: ",?\\s*[0-9]+(?:\\.[0-9]+)?\\s*(?:TB|GB|MB|KB|B)\\+?\\s*dry$")
+
+    /// The words after the name, minus the size the row already shows in its own column.
+    private static func cleanedDetail(_ rest: String) -> String? {
+        var detail = rest.trimmingCharacters(in: CharacterSet(charactersIn: " ,·"))
+        let range = NSRange(detail.startIndex..<detail.endIndex, in: detail)
+        detail = drySizePattern.stringByReplacingMatches(
+            in: detail, options: [], range: range, withTemplate: "")
+        detail = detail.trimmingCharacters(in: CharacterSet(charactersIn: " ,·"))
+        if detail.hasPrefix("would free") || detail == "dry" { return nil }
+        // An info row whose only detail is its size ("OrbStack data · 13.42GB").
+        if let only = firstSize(in: detail), bytes(from: detail) == only.bytes,
+            detail.allSatisfy({ $0.isNumber || $0 == "." || $0.isLetter || $0 == "+" }),
+            !detail.contains(" ")
+        {
+            return nil
+        }
+        detail = detail.replacingOccurrences(of: " · ", with: " — ")
+        return detail.isEmpty ? nil : detail
+    }
+
+    // MARK: - Summaries
+
+    /// The run's headline figure, from whichever wording this command and version uses.
+    public static func summary(in output: String) -> MoleSummary? {
+        let prefixes = [
+            "Potential space:", "Would free approximately:", "Space freed:", "Freed:",
+            "Total freed:", "Total:",
+        ]
+        for rawLine in output.split(separator: "\n").reversed() {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard let prefix = prefixes.first(where: { line.hasPrefix($0) }) else { continue }
+            let rest = String(line.dropFirst(prefix.count))
+            guard let size = firstSize(in: rest) else { continue }
+            return MoleSummary(
+                bytes: size.bytes, itemCount: itemCount(in: rest), isLowerBound: size.isLowerBound)
+        }
+        return nil
+    }
+
+    private static func itemCount(in text: String) -> Int? {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        if let match = countPattern.firstMatch(in: text, range: range),
+            let numberRange = Range(match.range(at: 1), in: text)
+        {
+            return Int(text[numberRange].replacingOccurrences(of: ",", with: ""))
+        }
+        // Purge: "| Items: 52 |"
+        if let label = text.range(of: "Items:") {
+            let digits = text[label.upperBound...].drop { $0 == " " }.prefix { $0.isNumber }
+            return Int(digits)
+        }
+        return nil
+    }
+
+    /// Notes worth surfacing before a run, in Mole's own terms.
+    public static func notes(in output: String) -> [MoleNote] {
+        var notes: [MoleNote] = []
+        let lowered = output.lowercased()
+        if lowered.contains("system caches need sudo")
+            || lowered.contains("system-level cleanup skipped")
+        {
+            notes.append(.adminStepsSkipped)
+        }
+        for rawLine in output.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard let first = line.first, itemKind(for: first) == .cleanable else { continue }
+            let body = line.dropFirst().trimmingCharacters(in: .whitespaces)
+            guard body.hasPrefix("Trash"), body.contains("empty") else { continue }
+            let range = NSRange(body.startIndex..<body.endIndex, in: body)
+            var count: Int?
+            if let match = countPattern.firstMatch(in: body, range: range),
+                let numberRange = Range(match.range(at: 1), in: body)
+            {
+                count = Int(body[numberRange].replacingOccurrences(of: ",", with: ""))
+            }
+            notes.append(.emptiesTrash(items: count))
+            break
+        }
+        return notes
+    }
+
+    // MARK: - Purge
+
+    /// `✓ [DRY RUN] ~/Projects/app/node_modules, 613.7MB` — one candidate per line.
+    public static func purgeCandidates(in output: String, home: String = NSHomeDirectory())
+        -> [MolePathEntry]
+    {
+        var entries: [MolePathEntry] = []
+        for rawLine in output.split(separator: "\n") {
+            var line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard let first = line.first, first == "✓" || first == "○" else { continue }
+            line = line.dropFirst().trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("[DRY RUN]") {
+                line = line.dropFirst("[DRY RUN]".count).trimmingCharacters(in: .whitespaces)
+            }
+            guard line.hasPrefix("~") || line.hasPrefix("/") else { continue }
+            var path = line
+            var size: UInt64?
+            if let comma = line.range(of: ", ", options: .backwards),
+                let parsed = firstSize(in: String(line[comma.upperBound...]))
+            {
+                path = String(line[..<comma.lowerBound])
+                size = parsed.bytes
+            }
+            entries.append(
+                MolePathEntry(
+                    section: "Project artifacts", path: expandTilde(path, home: home), size: size))
+        }
+        return entries
+    }
+
+    // MARK: - Installers
+
+    private static let installerRowPattern = try! NSRegularExpression(
+        pattern: "^(?:[➤▸▶›❯]\\s*)?[○●◉✓]\\s+(.+?)\\s{2,}([0-9.]+\\s*(?:TB|GB|MB|KB|B))\\s*\\|\\s*(.+)$")
+
+    private static let selectorCountPattern = try! NSRegularExpression(
+        pattern: "\\[[0-9]+/([0-9]+)\\]")
+
+    /// Rows of Mole's installer selector, which is the only listing `installer` prints.
+    /// Returns the rows and, when the selector says there are more than it drew, the total.
+    public static func installerCandidates(in output: String) -> (entries: [MolePathEntry], total: Int?) {
+        var entries: [MolePathEntry] = []
+        var seen: Set<String> = []
+        var total: Int?
+        for rawLine in output.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            let range = NSRange(line.startIndex..<line.endIndex, in: line)
+            if total == nil, line.contains("Select Installers"),
+                let match = selectorCountPattern.firstMatch(in: line, range: range),
+                let numberRange = Range(match.range(at: 1), in: line)
+            {
+                total = Int(line[numberRange])
+            }
+            guard let match = installerRowPattern.firstMatch(in: line, range: range),
+                let nameRange = Range(match.range(at: 1), in: line),
+                let sizeRange = Range(match.range(at: 2), in: line),
+                let placeRange = Range(match.range(at: 3), in: line)
+            else { continue }
+            let name = String(line[nameRange]).trimmingCharacters(in: .whitespaces)
+            let place = String(line[placeRange]).trimmingCharacters(in: .whitespaces)
+            // The selector redraws as it pages, so the same row can appear more than once.
+            guard seen.insert(name + "|" + place).inserted else { continue }
+            entries.append(
+                MolePathEntry(
+                    section: place, path: name, size: firstSize(in: String(line[sizeRange]))?.bytes))
+        }
+        return (entries, total)
+    }
+
+    // MARK: - Uninstall plan
+
+    /// The "Files to be removed" and "Personal data kept" lists of `uninstall --dry-run`.
+    public static func uninstallPlan(in output: String, home: String = NSHomeDirectory())
+        -> [MolePathEntry]
+    {
+        var entries: [MolePathEntry] = []
+        var section: String?
+        for rawLine in output.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasSuffix(":"), !line.hasPrefix("/"), !line.hasPrefix("~") {
+                section = String(line.dropLast())
+                continue
+            }
+            guard let section, let first = line.first,
+                first == "✓" || first == "⊙" || first == "○" || first == "◎"
+            else { continue }
+            var body = line.dropFirst().trimmingCharacters(in: .whitespaces)
+            var size: UInt64?
+            if let comma = body.range(of: " , ", options: .backwards) {
+                size = firstSize(in: String(body[comma.upperBound...]))?.bytes
+                body = String(body[..<comma.lowerBound])
+            }
+            // The per-app header ("◎ Slack [Brew] , 109.6MB") names the app, not a path.
+            guard body.hasPrefix("/") || body.hasPrefix("~") else { continue }
+            entries.append(
+                MolePathEntry(section: section, path: expandTilde(body, home: home), size: size))
+        }
+        return entries
+    }
+
+    // MARK: - Sizes
+
+    struct ParsedSize {
+        let bytes: UInt64
+        let isLowerBound: Bool
+    }
+
+    static func firstSize(in text: String) -> ParsedSize? {
+        sizes(in: text).first
+    }
+
+    static func lastSize(in text: String) -> ParsedSize? {
+        sizes(in: text).last
+    }
+
+    private static func sizes(in text: String) -> [ParsedSize] {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return sizePattern.matches(in: text, options: [], range: range).compactMap { match in
+            guard let valueRange = Range(match.range(at: 1), in: text),
+                let unitRange = Range(match.range(at: 2), in: text),
+                let value = Double(text[valueRange])
+            else { return nil }
+            return ParsedSize(
+                bytes: bytes(value: value, unit: String(text[unitRange])),
+                isLowerBound: match.range(at: 3).location != NSNotFound)
+        }
+    }
+
+    /// Parses one size token such as "58.2MB" or "0B".
+    public static func bytes(from token: String) -> UInt64? {
+        firstSize(in: token)?.bytes
     }
 
     /// Mole reports decimal units (913.6MB), matching Finder, so 1 KB is 1000 bytes here.
-    private static func bytes(value: Double, unit: String) -> UInt64 {
+    static func bytes(value: Double, unit: String) -> UInt64 {
         let multiplier: Double
-        switch unit {
+        switch unit.uppercased() {
         case "TB": multiplier = 1_000_000_000_000
         case "GB": multiplier = 1_000_000_000
         case "MB": multiplier = 1_000_000
@@ -97,5 +360,72 @@ enum MoleOutputParser {
         default: multiplier = 1
         }
         return UInt64((value * multiplier).rounded())
+    }
+
+    static func expandTilde(_ path: String, home: String) -> String {
+        if path == "~" { return home }
+        if path.hasPrefix("~/") { return home + path.dropFirst() }
+        return path
+    }
+}
+
+/// Reads `~/.config/mole/clean-list.txt`, the per-path list `mole clean --dry-run` writes.
+///
+/// It is the stable half of the preview: plain paths and sizes under `=== Section ===`
+/// headers, with no symbols to drift between versions.
+///
+///     === User essentials ===
+///     /Users/me/Library/Caches/Homebrew  # 43.4MB
+///     /Users/me/Library/Caches/GeoServices/Resources  # 52.1MB, counted under /Users/me/…
+public enum MoleCleanList {
+
+    public static var defaultURL: URL {
+        URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".config/mole/clean-list.txt")
+    }
+
+    /// The time in the header line, which says whether this file came from the preview just
+    /// run or from an older one.
+    public static func generatedAt(_ text: String) -> Date? {
+        guard let line = text.split(separator: "\n").first(where: { $0.contains("Cleanup Preview") }),
+            let dash = line.range(of: " - ", options: .backwards)
+        else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter.date(from: String(line[dash.upperBound...]).trimmingCharacters(in: .whitespaces))
+    }
+
+    public static func parse(_ text: String) -> [MolePathEntry] {
+        var entries: [MolePathEntry] = []
+        var section: String?
+        for rawLine in text.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("#") || line.isEmpty { continue }
+            if line.hasPrefix("==="), line.hasSuffix("===") {
+                section = line.trimmingCharacters(in: CharacterSet(charactersIn: "= "))
+                continue
+            }
+            guard let section, line.hasPrefix("/") || line.hasPrefix("~") else { continue }
+
+            guard let marker = line.range(of: "  # ", options: .backwards)
+                ?? line.range(of: " # ", options: .backwards)
+            else {
+                entries.append(MolePathEntry(section: section, path: line, size: nil))
+                continue
+            }
+            let path = String(line[..<marker.lowerBound]).trimmingCharacters(in: .whitespaces)
+            let annotation = String(line[marker.upperBound...])
+            var coveredBy: String?
+            if let covered = annotation.range(of: "counted under ") {
+                coveredBy = String(annotation[covered.upperBound...]).trimmingCharacters(in: .whitespaces)
+            }
+            let sizeToken = annotation.split(separator: ",").first.map(String.init) ?? annotation
+            entries.append(
+                MolePathEntry(
+                    section: section, path: path,
+                    size: MoleOutputParser.bytes(from: sizeToken),
+                    coveredBy: coveredBy))
+        }
+        return entries
     }
 }

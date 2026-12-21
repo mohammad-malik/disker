@@ -16,6 +16,7 @@ struct DetailView: View {
     /// Shared by every glass shape floating over the chart, so they can morph into one
     /// another as the breadcrumb grows and shrinks.
     @Namespace private var glassNamespace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Group {
@@ -24,8 +25,8 @@ struct DetailView: View {
                 chart
             case .recommendations:
                 RecommendationsPanel(model: model)
-            case .mole:
-                MoleView(model: model)
+            case .cleanUp:
+                CleanUpView(model: model, cleanUp: model.cleanUp)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -40,7 +41,9 @@ struct DetailView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .animation(.spring(response: 0.35, dampingFraction: 0.9), value: model.lastError)
+        .animation(
+            reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.9),
+            value: model.lastError)
         // No `.inspector` here. The panel is a third item in the AppKit split view — see
         // `SplitShell` for why: the modifier's panel is clipped by this column, which left it
         // rounded along the top and square along the bottom while the sidebar beside it was
@@ -75,33 +78,23 @@ struct DetailView: View {
     private var chart: some View {
         GlassEffectContainer(spacing: 12) {
             chartContent
-                .overlay(alignment: .topLeading) {
+                // One top bar for the path and the legend. As two independent overlays they
+                // were laid out without knowing about each other and collided on narrow
+                // windows; in one row the path takes what it needs first and the legend
+                // drops whole entries to fit what is left.
+                .overlay(alignment: .top) {
                     // Empty on a first-run scan, and an empty row of capsules is just a
                     // glass artefact floating over a spinner.
-                    if !model.breadcrumb.isEmpty {
-                        BreadcrumbBar(model: model, namespace: glassNamespace)
+                    if !model.breadcrumb.isEmpty, isShowingChart {
+                        ChartTopBar(model: model, namespace: glassNamespace)
                             .padding(.horizontal, 16)
                             .padding(.top, 12)
                     }
                 }
-                // Top-trailing, not over the middle of the chart. The chart is a circle in a
-                // wide pane, so this corner is dead space — where the legend sat before it
-                // covered live wedges for no reason, and glass over saturated colour turns
-                // muddy rather than lensing anything useful.
-                .overlay(alignment: .topTrailing) {
-                    if model.currentRoot != nil {
-                        CategoryLegend(totals: model.legendTotals)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
-                        .floatingGlass(in: Capsule())
-                        .padding(.horizontal, 16)
-                        .padding(.top, 12)
-                    }
-                }
                 .overlay(alignment: .bottom) {
-                    // Only on the chart: the other sections already show this in full,
-                    // and repeating it below them is noise.
-                    if case .overview = model.section {
+                    // Only on the overview, and only once there is a finished scan to
+                    // recommend from.
+                    if case .overview = model.section, isShowingChart {
                         RecommendationBar(model: model)
                             .padding(.horizontal, 16)
                             .padding(.bottom, 14)
@@ -110,15 +103,24 @@ struct DetailView: View {
         }
     }
 
+    private var isShowingChart: Bool {
+        if case .loaded = model.scanState { return true }
+        return false
+    }
+
     @ViewBuilder
     private var chartContent: some View {
         switch model.scanState {
         case .scanning(let progress):
             scanningState(progress)
         case .failed(let message):
-            ContentUnavailableView(
-                "Scan failed", systemImage: "exclamationmark.triangle",
-                description: Text(message))
+            ContentUnavailableView {
+                Label("Scan failed", systemImage: "exclamationmark.triangle")
+            } description: {
+                Text(message)
+            } actions: {
+                Button("Try Again") { Task { await model.scan() } }
+            }
         case .loaded, .idle:
             // Full bleed. An earlier version reserved space above and below for the floating
             // controls, which meant the chart never actually passed beneath them — so the
@@ -134,8 +136,9 @@ struct DetailView: View {
         VStack(spacing: 12) {
             ProgressView()
                 .controlSize(.large)
-            Text(progress.map { "\($0.filesScanned.formatted()) files" } ?? "Starting…")
+            Text(progress.map { "Scanning · \($0.filesScanned.formatted()) files" } ?? "Starting…")
                 .font(.headline)
+                .monospacedDigit()
             if let progress {
                 Text(progress.currentPath)
                     .font(.caption)
@@ -146,5 +149,6 @@ struct DetailView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .contain)
     }
 }
