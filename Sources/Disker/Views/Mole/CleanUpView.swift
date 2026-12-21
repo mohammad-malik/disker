@@ -363,7 +363,7 @@ struct CleanUpView: View {
             lines.append("Mole refreshes caches and services and repairs what its checks found. Nothing is deleted that you'd want back.")
             let steps = OptimizeAdminSteps.steps(in: preview.categories)
             if !steps.isEmpty {
-                lines.append("To \(steps.map { $0.title.lowercased() }.formatted(.list(type: .and))), macOS asks for an administrator password first. If you cancel it, the rest still runs.")
+                lines.append("To \(steps.map(\.phrase).formatted(.list(type: .and))), macOS asks for an administrator password first. If you cancel it, the rest still runs.")
             }
         }
         return lines.joined(separator: "\n\n")

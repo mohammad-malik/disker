@@ -564,7 +564,7 @@ final class CleanUpModel {
             return
         }
         Task { [weak self] in
-            let titles = steps.map { $0.title.lowercased() }.formatted(.list(type: .and))
+            let titles = steps.map(\.phrase).formatted(.list(type: .and))
             let result = await AdminScript.run(
                 steps, prompt: "Disker needs an administrator to \(titles) for Optimize.")
             guard let self else { return }

@@ -125,8 +125,11 @@ struct CleanUpReview: View {
             let bytes = uninstallRemovals.reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }
             return "Removes \(uninstallRemovals.count) items, \(bytes.formattedBytes)"
         case .optimize:
-            let changes = preview.categories.flatMap(\.items).filter { $0.kind == .cleanable }.count
-            return "\(changes) checks in \(preview.categories.count) areas"
+            // Mole's own count, from its preview's closing banner.
+            if let line = MoleOutputParser.optimizeSummary(in: preview.log).first(where: { $0.hasPrefix("Would apply") }) {
+                return line.replacingOccurrences(of: "Would apply", with: "Applies")
+            }
+            return "Checks \(preview.categories.count) areas"
         }
     }
 
@@ -141,6 +144,11 @@ struct CleanUpReview: View {
         if preview.operation == .uninstall {
             let apps = Set(uninstallRemovals.compactMap(\.group)).count
             parts.append(apps == 1 ? "1 app" : "\(apps) apps")
+        }
+        if preview.operation == .optimize {
+            parts.append("\(preview.categories.count) areas checked")
+            let attention = preview.categories.flatMap(\.items).filter { $0.kind == .review }.count
+            if attention > 0 { parts.append("\(attention) need your attention") }
         }
         if protectedBytes > 0 { parts.append("\(protectedBytes.formattedBytes) now protected") }
         parts.append("Previewed \(preview.takenAt.formatted(date: .omitted, time: .shortened))")
@@ -306,7 +314,7 @@ struct CleanUpReview: View {
         case .optimize:
             let steps = adminSteps
             guard !steps.isEmpty else { return [] }
-            let list = steps.map { $0.title.lowercased() }.formatted(.list(type: .and))
+            let list = steps.map(\.phrase).formatted(.list(type: .and))
             return [(
                 "To \(list), macOS asks for an administrator password. Cancel it and the rest still runs.",
                 "lock.shield", nil)]
@@ -384,6 +392,21 @@ struct CleanUpReview: View {
                 .listRowSeparator(.hidden)
                 .selectionDisabled()
 
+            if preview.operation == .uninstall {
+                // One open section per app, so what goes with each is in view without
+                // expanding anything.
+                ForEach(nodes) { node in
+                    Section {
+                        ForEach(node.children ?? []) { child in
+                            row(child)
+                                .tag(child.id)
+                        }
+                    } header: {
+                        row(node)
+                            .padding(.top, 6)
+                    }
+                }
+            } else {
             Section {
                 OutlineGroup(nodes, children: \.children) { node in
                     row(node)
@@ -400,6 +423,7 @@ struct CleanUpReview: View {
                         .foregroundStyle(.secondary)
                         .padding(.top, 6)
                 }
+            }
             }
         }
         .listStyle(.inset)
@@ -749,11 +773,14 @@ enum ReviewNodeBuilder {
             let removed = rows.filter(MolePreview.isUninstallRemoval)
             let bytes = removed.reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }
             let leftovers = removed.count - 1
+            let leftInPlace = rows.count - removed.count
+            var subtitle = leftovers > 0
+                ? "App and \(leftovers) related \(leftovers == 1 ? "item" : "items")"
+                : "App only"
+            if leftInPlace > 0 { subtitle += " · \(leftInPlace) left in place" }
             return ReviewNode(
                 id: "app|" + name, kind: .section, title: name,
-                subtitle: leftovers > 0
-                    ? "App and \(leftovers) related \(leftovers == 1 ? "item" : "items")"
-                    : "App only",
+                subtitle: subtitle,
                 size: bytes, path: nil, isProtected: false,
                 children: rows.map { row($0, kind: $0.section == Section.reviewOnly ? .info : .path) },
                 appPath: appPaths[name])

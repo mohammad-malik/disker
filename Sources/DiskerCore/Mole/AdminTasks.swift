@@ -17,6 +17,12 @@ public struct AdminStep: Sendable, Hashable, Identifiable {
     /// POSIX shell, run as root. Exit status 0 is success.
     let command: String
 
+    /// The title for use mid-sentence: "refresh the DNS cache", acronyms kept.
+    public var phrase: String {
+        guard let first = title.first else { return title }
+        return first.lowercased() + title.dropFirst()
+    }
+
     public init(id: String, title: String, command: String) {
         self.id = id
         self.title = title
