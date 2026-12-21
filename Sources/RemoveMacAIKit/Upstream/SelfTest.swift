@@ -212,7 +212,7 @@ func selfTest() -> Bool {
     let blocks = payloads.first { ($0["PayloadIdentifier"] as? String)?.hasSuffix(".com.apple.MobileAsset") == true }!
     let content = (blocks["PayloadContent"] as! [String: Any])["com.apple.MobileAsset"] as! [String: Any]
     let settings = ((content["Forced"] as! [[String: Any]])[0]["mcx_preference_settings"]) as! [String: String]
-    check(settings.count == Catalog.availableModelSets.count && settings.values.allSatisfy { $0.hasPrefix("https://127.0.0.1:9/") },
+    check(settings.count == Catalog.availableModelSets.count && settings.values.allSatisfy { $0 == Profile.blockedURL && !$0.hasPrefix(Profile.retriedURL) },
       "the profile blocks downloads for every removed set")
     let uuids = payloads.compactMap { $0["PayloadUUID"] as? String } + [plist["PayloadUUID"] as! String]
     check(Set(uuids).count == uuids.count && Profile.uuid("a") == Profile.uuid("a"),
@@ -228,6 +228,13 @@ func selfTest() -> Bool {
       && !Profile.Installed(on: true, ai: true).stale
       && Profile.Installed(on: true, ai: true, features: []).contents?.ai == nil,
       "a profile made before macOS gained features is installed again")
+    let old = Profile.Installed(on: true, ai: true, kept: ["siri"], tweaks: ["analytics"], features: all, retries: true)
+    var oldSnapshot = Snapshot()
+    oldSnapshot.profile = old
+    let renewed = Plan.make(wanted: ["analytics"], ai: ["siri"], snapshot: oldSnapshot) { $0.id == "analytics" ? .applied : .notApplied }
+    check(old.contents == Profile.Contents(ai: nil, tweaks: ["analytics"])
+      && renewed.profile == Profile.Contents(ai: ["siri"], tweaks: ["analytics"]) && renewed.apply.isEmpty && renewed.revert.isEmpty,
+      "a profile with the old download block is replaced, and keeps its choices")
 
     let keep = try PropertyListSerialization.propertyList(from: Profile.data(Profile.Contents(ai: ["writing-tools"], tweaks: [])), format: nil)
       as! [String: Any]
@@ -326,7 +333,15 @@ func selfTest() -> Bool {
     check(false, "the tweak profile builds: \(error)")
   }
 
+  check(Commands.appInstall(undo: "curl x | bash -s revert") == "curl x | bash -s app", "the one-line installer offers the app with the same command")
+  check(Commands.appInstall(undo: nil) == nil, "a brew or source install isn't told to install the app")
   check(Storage.uniqueName("a.app", in: "/nonexistent-folder") == "a.app", "trash names stay as they are when free")
+  check(Storage.uniqueName("a.db", in: "/nonexistent-folder", avoiding: ["a.db"]) == "a 2.db", "a name already given to another item in the batch is numbered")
+  check(Storage.uniqueName("a.db", in: "/nonexistent-folder", avoiding: ["a.db", "a 2.db"]) == "a 3.db", "numbering skips names already given in the batch")
+  check(Storage.trashMoves(["/x/Cache.db", "/y/cache.db"], to: "/nonexistent-folder") == [
+    "/bin/mv -f '/x/Cache.db' '/nonexistent-folder/Cache.db'",
+    "/bin/mv -f '/y/cache.db' '/nonexistent-folder/cache 2.db'",
+  ], "names that differ only in capitals don't share a Trash name")
   let script = BackgroundItem(label: "com.example.sync", plist: "", program: "/bin/bash",
     arguments: ["/bin/bash", "/Users/x/bin/sync.sh"], system: false)
   let helper = BackgroundItem(label: "dev.orbstack.OrbStack.privhelper", plist: "",
@@ -555,15 +570,190 @@ func selfTest() -> Bool {
       "switching a partly applied tweak on and off undoes it")
   }
 
-  let macUpdate: [String: Any] = ["Display Name": "macOS 27.2", "Display Version": "27.2"]
-  let toolsUpdate: [String: Any] = ["Display Name": "Command Line Tools for Xcode 27.2", "Display Version": "27.2"]
-  check(PendingUpdate.name(in: ["RecommendedUpdates": [toolsUpdate, macUpdate]], running: "27.0") == "macOS 27.2",
-    "a pending macOS update is found among other updates")
-  check(PendingUpdate.name(in: ["RecommendedUpdates": [toolsUpdate]], running: "27.0") == nil
-    && PendingUpdate.name(in: ["RecommendedUpdates": [macUpdate]], running: "27.2") == nil
-    && PendingUpdate.name(in: [:], running: "27.0") == nil,
-    "other updates, the running version and an empty list don't count as a pending macOS update")
-  check(PendingUpdate.slowedBy(Profile.Installed()) == nil, "no update warning without the profile")
+  func activated(_ status: Int, _ json: [String: Any]) -> String {
+    switch Pro.activation(status: status, json: json) {
+    case .success(let (id, monthly)): return id + (monthly ? " monthly" : "")
+    case .failure(let error): return "\(error)"
+    }
+  }
+  check(activated(200, ["id": "act", "license_key": ["status": "granted"]]) == "act"
+    && activated(404, [:]) == "\(Pro.LicenseError.notFound)"
+    && activated(403, ["detail": "limit reached"]) == "\(Pro.LicenseError.refused("limit reached"))",
+    "a Polar activation gives its id, and a missing or refused key says why")
+  check(activated(200, ["id": "act", "license_key": ["status": "granted", "benefit_id": Pro.monthlyBenefitID]]) == "act monthly"
+    && activated(200, ["id": "act", "license_key": ["status": "granted", "benefit_id": "other"]]) == "act",
+    "a monthly key is told apart from yearly and lifetime keys")
+  var monthly = Pro.State()
+  monthly.key = "k"
+  monthly.confirmBy = Date(timeIntervalSince1970: 1000)
+  var lifetime = Pro.State()
+  lifetime.key = "k"
+  check(monthly.on(at: Date(timeIntervalSince1970: 999)) && !monthly.on(at: Date(timeIntervalSince1970: 1000))
+    && monthly.paused(at: Date(timeIntervalSince1970: 1000)) && lifetime.on() && !lifetime.paused() && !Pro.State().on(),
+    "a monthly key pauses Pro after its confirm date, and other keys never pause")
+  if case .success = Pro.confirmation(status: 200, json: ["status": "granted"]),
+     case .failure(.ended) = Pro.confirmation(status: 200, json: ["status": "revoked"]),
+     case .failure(.ended) = Pro.confirmation(status: 404, json: [:]) {
+    check(true, "confirming a monthly key keeps Pro on, and an ended subscription turns it off")
+  } else {
+    check(false, "confirming a monthly key keeps Pro on, and an ended subscription turns it off")
+  }
+  if case .failure(.refused) = Pro.activation(status: 200, json: ["id": "act", "license_key": ["status": "revoked"]]) {
+    check(true, "a revoked license key doesn't unlock Pro")
+  } else {
+    check(false, "a revoked license key doesn't unlock Pro")
+  }
+  check(Pro.forSale || Pro.activate("anything") == .notForSale, "a key isn't sent anywhere while Pro isn't on sale")
+  if let local = Tweaks.all.first(where: { !$0.inProfile && $0.changes != [.knowledgeGraph] }), let profiled = Tweaks.all.first(where: { $0.inProfile }) {
+    let journaled: Set<String> = [local.id, profiled.id]
+    check(Pro.drifted(journaled: journaled, state: { _ in .notApplied }).map(\.id) == [local.id]
+      && Pro.drifted(journaled: journaled, state: { _ in .applied }).isEmpty
+      && Pro.drifted(journaled: [], state: { _ in .notApplied }).isEmpty,
+      "after an update only per-user settings RemoveMacAI changed are put back")
+  }
+  if let graph = Tweaks.tweak(KnowledgeGraph.key), !Pro.unlocked {
+    check(Pro.drifted(journaled: [graph.id], state: { _ in .notApplied }).isEmpty,
+      "without Pro the knowledge graph isn't offered back after an update")
+  }
+  if getuid() != 0, let local = Tweaks.all.first(where: { !$0.inProfile && $0.changes != [.knowledgeGraph] }) {
+    let realFolder = Engine.folder
+    Engine.folder = FileManager.default.temporaryDirectory.appendingPathComponent("removemacai-selftest-\(UUID().uuidString)")
+    defer {
+      try? FileManager.default.removeItem(at: Engine.folder)
+      Engine.folder = realFolder
+    }
+    var journal = Engine.Journal()
+    journal.entries["k"] = .init(tweak: local.id, date: Date(), previous: .pref(nil))
+    Engine.save(journal)
+    let firstLook = Pro.resetByUpdate(state: { _ in .notApplied })
+    let sameBuild = Pro.resetByUpdate(state: { _ in .notApplied })
+    var state = Pro.load()
+    state.lastBuild = "older"
+    Pro.save(state)
+    let updated = Pro.resetByUpdate(state: { _ in .notApplied }).map(\.id)
+    state.lastBuild = "older"
+    state.key = "k"
+    Pro.save(state)
+    check(firstLook.isEmpty && sameBuild.isEmpty && updated == [local.id] && Pro.resetByUpdate(state: { _ in .notApplied }).isEmpty,
+      "without Pro, settings a macOS update reset are pointed out once per update")
+  }
+  let loginAgent = Pro.agent(label: Pro.watchLabel, arguments: ["x"], weekly: false)
+  let weeklyAgent = Pro.agent(label: Pro.cleanLabel, arguments: ["x"], weekly: true)
+  check(loginAgent["RunAtLoad"] as? Bool == true && loginAgent["StartCalendarInterval"] == nil
+    && weeklyAgent["RunAtLoad"] == nil && weeklyAgent["StartCalendarInterval"] != nil,
+    "the update watch runs at login and the clean-up once a week")
+  check(Pro.stable("/opt/homebrew/Cellar/removemacai/1.3.5/bin/removemacai") == "/opt/homebrew/opt/removemacai/bin/removemacai"
+    && Pro.stable("/Applications/RemoveMacAI.app/Contents/MacOS/RemoveMacAI") == "/Applications/RemoveMacAI.app/Contents/MacOS/RemoveMacAI",
+    "background agents survive a Homebrew upgrade")
+  let oldState = try? JSONDecoder().decode(Pro.State.self, from: Data(#"{"key":"k"}"#.utf8))
+  check(oldState?.key == "k" && oldState?.watch == false && oldState?.weeklyClean == [],
+    "a Pro state file missing newer fields still reads")
+  var rootOwned = StorageItem(id: "test", title: "test", detail: "")
+  rootOwned.paths = ["/usr"]
+  check(Pro.ownPaths(rootOwned).paths.isEmpty, "the weekly clean-up skips files another user owns, so it never asks for a password")
+
+  do {
+    let real = (KnowledgeGraph.folder, KnowledgeGraph.entities, KnowledgeGraph.stopServices, KnowledgeGraph.startService)
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("removemacai-selftest-\(UUID().uuidString)").path
+    defer {
+      try? FileManager.default.removeItem(atPath: root)
+      (KnowledgeGraph.folder, KnowledgeGraph.entities, KnowledgeGraph.stopServices, KnowledgeGraph.startService) = real
+    }
+    (KnowledgeGraph.folder, KnowledgeGraph.entities) = (root, root + "/entities.sqlite3")
+    (KnowledgeGraph.stopServices, KnowledgeGraph.startService) = ({}, {})
+    check(KnowledgeGraph.state(journaled: false) == .notApplied, "a Mac without a knowledge graph shows the switch as off")
+    try? FileManager.default.createDirectory(atPath: root + "/Artifacts/siri", withIntermediateDirectories: true)
+    for name in ["views.db", "graph.db", "keyvalue.db", "Artifacts/siri/view.db", "entities.sqlite3"] {
+      FileManager.default.createFile(atPath: root + "/" + name, contents: nil)
+    }
+    do {
+      let views = try KnowledgeGraph.Database(root + "/views.db", write: true)
+      try views.run("""
+        CREATE TABLE viewConfigRecord (id INTEGER PRIMARY KEY, name TEXT, generationType TEXT);
+        CREATE TABLE viewState (viewOrderedId INTEGER PRIMARY KEY, enabledStatus INTEGER, attemptCount INTEGER, bookmark BLOB);
+        CREATE TABLE sourceListenerConfig (sourceListenerConfigId INTEGER PRIMARY KEY, viewOrderedId INTEGER);
+        CREATE TABLE sourceListenerState (sourceListenerId INTEGER PRIMARY KEY, sourceListenerConfigId INTEGER, bookmark BLOB);
+        INSERT INTO viewConfigRecord VALUES (0,'people','subgraph'),(1,'holidayEvent','sqlConnection'),(2,'Index','biomeIncremental');
+        INSERT INTO viewState VALUES (0,0,0,'read'),(1,0,0,'read'),(2,0,0,'read');
+        INSERT INTO sourceListenerConfig VALUES (0,0),(1,1);
+        INSERT INTO sourceListenerState VALUES (0,0,'read'),(1,1,'read');
+        """)
+      let graph = try KnowledgeGraph.Database(root + "/graph.db", write: true)
+      try graph.run("CREATE TABLE entity (subject TEXT); CREATE TABLE phase_status (status TEXT); INSERT INTO entity VALUES ('person')")
+      let keyvalue = try KnowledgeGraph.Database(root + "/keyvalue.db", write: true)
+      try keyvalue.run("CREATE TABLE keyvalue (domain TEXT, key TEXT); INSERT INTO keyvalue VALUES ('VisionSignalsEntityToVision','face'),('RelationshipAliasKV','Mother')")
+      let siri = try KnowledgeGraph.Database(root + "/Artifacts/siri/view.db", write: true)
+      try siri.run("CREATE TABLE interactions (id TEXT); INSERT INTO interactions VALUES ('message'); CREATE VIRTUAL TABLE found USING fts5(id, content='interactions'); INSERT INTO found(found) VALUES ('rebuild')")
+      let people = try KnowledgeGraph.Database(root + "/entities.sqlite3", write: true)
+      // The index misses the second person, as macOS's own can.
+      try people.run("""
+        CREATE TABLE Person (name TEXT);
+        CREATE VIRTUAL TABLE Person_fts USING fts5(name, content='Person');
+        INSERT INTO Person VALUES ('Asha'); INSERT INTO Person_fts(Person_fts) VALUES ('rebuild'); INSERT INTO Person VALUES ('Ravi');
+        CREATE TRIGGER Person_ad AFTER DELETE ON Person BEGIN INSERT INTO Person_fts(Person_fts, rowid, name) VALUES ('delete', old.rowid, old.name); END;
+        """)
+      try? FileManager.default.createDirectory(atPath: root + "/Artifacts/siri/remembers", withIntermediateDirectories: true)
+      FileManager.default.createFile(atPath: root + "/Artifacts/siri/remembers/view.db", contents: nil)
+      let remembers = try KnowledgeGraph.Database(root + "/Artifacts/siri/remembers/view.db", write: true)
+      try remembers.run("""
+        CREATE TABLE interactions (id TEXT, bundleId TEXT);
+        INSERT INTO interactions VALUES ('1','net.whatsapp.WhatsApp'),('2','net.whatsapp.WhatsApp'),('3','com.apple.MobileSMS'),('4',NULL);
+        """)
+      try graph.run("CREATE TABLE stable_graph (fact TEXT); CREATE TABLE event_graph (fact TEXT); INSERT INTO stable_graph VALUES ('a'),('b'); INSERT INTO event_graph VALUES ('c')")
+      let scan = KnowledgeGraph.scan()
+      check(scan?.people == 2 && scan?.interactions == 4 && scan?.facts == 3
+        && scan?.apps.map(\.count) == [2, 1] && scan?.apps.first?.name.lowercased().contains("whatsapp") == true,
+        "the scan counts the people, interactions and facts macOS collected, and the apps they came from")
+      try views.run("UPDATE viewState SET enabledStatus = 1 WHERE viewOrderedId = 0")
+      let natural = KnowledgeGraph.state(journaled: false)
+      let untouched = KnowledgeGraph.revert()
+      check(natural == .notApplied && untouched.isEmpty && FileManager.default.fileExists(atPath: root + "/views.db"),
+        "a view macOS keeps off by itself isn't counted as stopped, and undo leaves that graph alone")
+      try views.run("UPDATE viewState SET enabledStatus = 0 WHERE viewOrderedId = 0")
+      check(try KnowledgeGraph.access() == .ok && KnowledgeGraph.access() == .ok && (try views.int("SELECT count(*) FROM viewState")) == 3,
+        "checking access twice keeps working without closing the database")
+      let before = KnowledgeGraph.state(journaled: false)
+      let problems = KnowledgeGraph.apply()
+      let after = KnowledgeGraph.state(journaled: true)
+      // What macOS does on its own: re-enable a view, and write to the graph.
+      try views.run("UPDATE viewState SET enabledStatus = 0")
+      try graph.run("INSERT INTO entity VALUES ('person'); INSERT INTO phase_status VALUES ('done')")
+      try keyvalue.run("INSERT INTO keyvalue VALUES ('VisionSignalsEntityToVision','face')")
+      let states = try views.strings("SELECT enabledStatus FROM viewState ORDER BY viewOrderedId")
+      check(try before == .notApplied && problems.isEmpty && after == .applied && states == ["1", "0", "0"]
+        && (try graph.int("SELECT count(*) FROM entity")) == 0 && (try graph.int("SELECT count(*) FROM phase_status")) == 1
+        && (try siri.int("SELECT count(*) FROM interactions")) == 0 && (try siri.int("SELECT count(*) FROM found WHERE found MATCH 'message'")) == 0
+        && (try people.int("SELECT count(*) FROM Person")) == 0
+        && (try keyvalue.strings("SELECT key FROM keyvalue")) == ["Mother"],
+        "the knowledge graph is emptied, stays off and leaves public views alone")
+      try people.run("INSERT INTO Person VALUES ('Asha')")
+      check(KnowledgeGraph.state(journaled: true) == .partial, "people left behind in the knowledge graph are noticed")
+      try people.run("DROP TRIGGER Person_ad; DELETE FROM Person")
+      check(KnowledgeGraph.state(journaled: true) == .applied, "the knowledge graph switch shows as on once they are gone")
+      var resets = 0
+      Pro.pause = { _ in
+        resets += 1
+        if resets == 1 { try? views.run("DROP TRIGGER removemacai_views_insert; DROP TRIGGER removemacai_views_update; UPDATE viewState SET enabledStatus = 0") }
+      }
+      Pro.keepKnowledgeGraph(journaled: true, tries: 3)
+      Pro.pause = { Thread.sleep(forTimeInterval: $0) }
+      check(resets == 2 && KnowledgeGraph.state(journaled: true) == .applied,
+        "the knowledge graph switch is put back when macOS turns it on again after login")
+      try graph.run("DROP TRIGGER removemacai_entity")
+      check(KnowledgeGraph.state(journaled: true) == .applied, "an empty table macOS recreated without its guard still counts as stopped")
+      try graph.run("INSERT INTO entity VALUES ('person')")
+      check(KnowledgeGraph.state(journaled: true) == .partial, "a rebuilt knowledge graph file is noticed")
+      var started = false
+      KnowledgeGraph.startService = {
+        started = true
+        try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: root + "/views.db", contents: nil)
+      }
+      check(KnowledgeGraph.revert().isEmpty && started && !FileManager.default.fileExists(atPath: root + "/graph.db")
+        && KnowledgeGraph.state(journaled: false) == .notApplied,
+        "undoing the knowledge graph switch makes macOS build it again")
+    } catch { check(false, "the knowledge graph switch: \(error)") }
+  }
 
   print(failed == 0 ? Term.green("all checks passed") : Term.red("\(failed) failed"))
   return failed == 0

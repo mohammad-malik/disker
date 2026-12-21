@@ -15,6 +15,14 @@ struct ContentView: View {
           if model.pendingCount > 0 { PendingBar() }
         }
     }
+    .alert("The macOS update reset \(model.updateReset.count) of your settings",
+           isPresented: Binding(get: { !model.updateReset.isEmpty }, set: { if !$0 { model.updateReset = [] } })) {
+      Button("Put Them Back") { model.putBackUpdateReset() }
+      Button("Not Now", role: .cancel) {}
+    } message: {
+      Text("RemoveMacAI can put them back now.")
+    }
+    .task { model.checkUpdateReset() }
     .sheet(isPresented: $model.showingWelcome) { WelcomeSheet() }
     .sheet(isPresented: $model.reviewing) { ReviewSheet() }
     .sheet(isPresented: Binding(get: { model.run != nil }, set: { if !$0 { model.dismissRun() } })) {
@@ -34,6 +42,7 @@ struct DetailView: View {
     case .background: BackgroundView()
     case .storage: StorageView()
     case .changes: ChangesView()
+    case .pro: ProView()
     }
   }
 }
@@ -352,7 +361,7 @@ struct ApproveProfileView: View {
       if !remove {
         DisclosureGroup("What's in this profile?", isExpanded: $showContents) {
           VStack(alignment: .leading, spacing: 8) {
-            Text("It turns off the Apple Intelligence features you chose, points the model downloads at a closed address on your own Mac so macOS can't fetch them again, and holds the settings marked with a lock. Nothing else.")
+            Text("It turns off the Apple Intelligence features you chose, points the model downloads at a folder on Apple's server that doesn't exist, so macOS can't fetch them again, and holds the settings marked with a lock. Nothing else.")
               .fixedSize(horizontal: false, vertical: true)
             Button("Show the Profile File") { NSWorkspace.shared.activateFileViewerSelecting([Profile.file]) }
               .buttonStyle(.link)
@@ -430,6 +439,9 @@ struct FinishedView: View {
         .frame(maxWidth: 440, maxHeight: 160)
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 10).fill(.quaternary.opacity(0.5)))
+      }
+      if problems.contains(where: { $0.hasSuffix(KnowledgeGraph.needsAccess) }) {
+        Button("Open Full Disk Access Settings") { Commands.openFullDiskAccessSettings() }
       }
       if problems.isEmpty {
         VStack(spacing: 6) {

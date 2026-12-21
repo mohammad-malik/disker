@@ -1,15 +1,22 @@
+import AppKit
 import SwiftUI
 
 // MARK: - Overview
 
 struct OverviewView: View {
   @Environment(AppModel.self) private var model
+  @State private var graph: GraphInfo?
+  @State private var graphLoads = 0
+
+  /// Apple Intelligence is off and nothing is left to do, so it gets one line, not the big card.
+  var quietStatus: Bool { model.currentAI?.isEmpty == true && model.leftoverBytes == 0 && !model.loadingModels }
 
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 18) {
-        StatusHero()
-        if let update = model.slowedUpdate { UpdateNotice(name: update) }
+        if quietStatus { QuietStatus() } else { StatusHero() }
+        if model.snapshot.profile.retries { OldProfileNotice() }
+        if let graph { KnowledgeGraphHero(info: graph) }
         if model.showMoreTools { tools } else { moreTools }
         SafetyCard { model.openWelcome() }
           .padding(16)
@@ -25,6 +32,17 @@ struct OverviewView: View {
       .frame(maxWidth: .infinity)
     }
     .navigationTitle("Overview")
+    .task(id: model.graphRefresh) { await loadGraph() }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      Task { await loadGraph() }
+    }
+  }
+
+  func loadGraph() async {
+    graphLoads += 1
+    let load = graphLoads
+    let info = await GraphInfo.load()
+    if load == graphLoads && info != graph { graph = info }
   }
 
   var moreTools: some View {
@@ -47,13 +65,15 @@ struct OverviewView: View {
 
   @ViewBuilder
   var tools: some View {
-    HStack(spacing: 12) {
+    HStack(spacing: 0) {
       StatTile(title: "Settings changed", value: String(localized: "\(model.appliedCount) of \(model.availableCount)"), link: model.appliedCount > 0 ? "See which ones" : "Browse settings") {
         model.page = .group(TweakGroup.allCases.first { model.switchedOn(in: $0).on > 0 } ?? .privacy)
       }
+      Divider()
       StatTile(title: "Apps running in the background", value: model.background.isEmpty ? L("None") : "\(model.background.count)", link: "See what they are") {
         model.page = .background
       }
+      Divider()
       StatTile(
         title: "Space you can get back",
         value: model.scanned ? UISize.of(model.storage.reduce(0) { $0 + $1.bytes }) : L("Not checked"),
@@ -63,6 +83,8 @@ struct OverviewView: View {
         if !model.scanned && !model.scanning { model.scan() }
       }
     }
+    .fixedSize(horizontal: false, vertical: true)
+    .card()
     VStack(alignment: .leading, spacing: 10) {
       Text("Or start with a preset").font(.headline)
       VStack(spacing: 0) {
@@ -92,19 +114,58 @@ struct OverviewView: View {
   }
 }
 
-/// A macOS update is waiting, and its download will stop on the models the profile blocks.
-struct UpdateNotice: View {
-  let name: String
+/// Asked once: most people never choose Check for Updates, so they never hear
+/// about a new version. Off unless they say yes.
+struct UpdatesQuestion: View {
+  @Environment(AppModel.self) private var model
+  @AppStorage("UpdatesAsked") private var asked = false
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      Label("\(name) may look stuck while it downloads", systemImage: "exclamationmark.triangle")
+    if !asked && !model.weeklyUpdates {
+      HStack(alignment: .top, spacing: 14) {
+        Image(systemName: "arrow.down.circle")
+          .font(.title2).foregroundStyle(.tint).frame(width: 28)
+          .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 3) {
+          Text("Hear about new versions?").font(.headline)
+          Text("macOS updates switch things back on, and new versions of RemoveMacAI keep up with them. Once a week the app can ask GitHub for the latest version number. It sends nothing about your Mac.")
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        Spacer()
+        VStack(alignment: .trailing, spacing: 6) {
+          Button("Check Every Week") {
+            model.weeklyUpdates = true
+            asked = true
+          }
+          .buttonStyle(.borderedProminent)
+          Button("No Thanks") { asked = true }
+            .buttonStyle(.link)
+        }
+      }
+      .padding(16)
+      .card()
+    }
+  }
+}
+
+/// The profile has the old download block, which holds up macOS updates.
+struct OldProfileNotice: View {
+  @Environment(AppModel.self) private var model
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Label("Install the new profile before you update macOS", systemImage: "exclamationmark.triangle")
         .font(.headline)
-      Text("Software Update keeps retrying the models RemoveMacAI blocks. After about 2 hours with your Mac awake, it carries on by itself. To skip the wait, turn Apple Intelligence back on here, restart, update, then turn it off again.")
+      Text("The profile on this Mac is from an older version of RemoveMacAI. With it, a macOS update can look stuck for about 2 hours. Install the new one at least 3 hours before you update.")
         .foregroundStyle(.secondary)
         .fixedSize(horizontal: false, vertical: true)
-      Link("Read more on GitHub", destination: URL(string: "https://github.com/omlahore/RemoveMacAI/issues/109")!)
-        .font(.callout)
+      HStack(spacing: 14) {
+        Button("Install the New Profile…") { model.installNewProfile() }
+          .buttonStyle(.borderedProminent)
+        Link("Read more on GitHub", destination: URL(string: "https://github.com/omlahore/RemoveMacAI/issues/109")!)
+          .font(.callout)
+      }
     }
     .padding(16)
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -117,6 +178,7 @@ struct StatusHero: View {
   @Environment(AppModel.self) private var model
 
   var off: Bool { model.currentAI != nil }
+  var keepsSome: Bool { model.currentAI?.isEmpty == false }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
@@ -130,7 +192,7 @@ struct StatusHero: View {
         .frame(width: 52, height: 52)
         .accessibilityHidden(true)
         VStack(alignment: .leading, spacing: 3) {
-          Text(off ? "Apple Intelligence is off" : "Apple Intelligence is on")
+          Text(!off ? "Apple Intelligence is on" : keepsSome ? "Apple Intelligence is partly off" : "Apple Intelligence is off")
             .font(.title2.weight(.bold))
           Text(subtitle).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
@@ -143,7 +205,7 @@ struct StatusHero: View {
       }
       HStack(spacing: 10) {
         if off {
-          if model.modelTotal > 0 {
+          if model.leftoverBytes > 0 {
             Button("Delete the Leftover Models…") { model.deleteLeftoverModels() }
               .buttonStyle(.borderedProminent)
           }
@@ -175,16 +237,61 @@ struct StatusHero: View {
   var subtitle: String {
     if model.loadingModels { return String(localized: "Checking how much space its models take…") }
     if off {
-      if model.modelTotal > 0 { return String(localized: "\(UISize.of(model.modelTotal)) of models are still on disk. macOS won't download more.") }
+      let needed = model.modelTotal - model.leftoverBytes
+      let keptModels = needed > 0 ? " " + String(localized: "The features you kept need \(UISize.of(needed)) of models.") : ""
+      if model.leftoverBytes > 0 {
+        let left = String(localized: "\(UISize.of(model.leftoverBytes)) of models are still on disk. macOS won't download more.")
+        guard let kept = model.currentAI, !kept.isEmpty else { return left }
+        return needed > 0
+          ? String(localized: "Features kept on: \(kept.count). They need \(UISize.of(needed)) of models, and the other \(UISize.of(model.leftoverBytes)) can go.")
+          : String(localized: "Features kept on: \(kept.count).") + " " + left
+      }
       if let kept = model.currentAI, !kept.isEmpty {
-        return kept.count == 1
+        return (kept.count == 1
           ? String(localized: "1 feature is kept on. Everything else is off and its models are gone.")
-          : String(localized: "\(kept.count) features are kept on. Everything else is off and its models are gone.")
+          : String(localized: "\(kept.count) features are kept on. Everything else is off and its models are gone.")) + keptModels
       }
       return String(localized: "Its models are gone and macOS won't download them again.")
     }
     if model.modelTotal > 0 { return String(localized: "Its models take \(UISize.of(model.modelTotal)) on this Mac, whether you use them or not.") }
     return String(localized: "Its features are on. RemoveMacAI can turn off the ones you don't use.")
+  }
+}
+
+/// One line in place of the big status card once there's nothing left to do.
+struct QuietStatus: View {
+  @Environment(AppModel.self) private var model
+
+  var body: some View {
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 8) {
+        dot
+        Text("Apple Intelligence is off").font(.callout.weight(.medium))
+        Text("Its models are gone and macOS won't download them again.").font(.callout).foregroundStyle(.secondary)
+          .fixedSize()
+        Spacer(minLength: 8)
+        change
+      }
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        dot
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Apple Intelligence is off").font(.callout.weight(.medium))
+          Text("Its models are gone and macOS won't download them again.").font(.callout).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        Spacer(minLength: 8)
+        change
+      }
+    }
+    .padding(.horizontal, 4)
+  }
+
+  var dot: some View {
+    Circle().fill(Color.green).frame(width: 8, height: 8).accessibilityHidden(true)
+  }
+
+  var change: some View {
+    Button("Change What's Kept On") { model.page = .intelligence }.buttonStyle(.link).fixedSize()
   }
 }
 
@@ -206,7 +313,6 @@ struct StatTile: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .card()
   }
 }
 
@@ -291,9 +397,12 @@ struct IntelligenceView: View {
             }
           }
           LabeledContent("Total") { Text(UISize.of(model.modelTotal)).fontWeight(.semibold) }
-          if model.currentAI != nil && model.modelTotal > 0 {
+          if let kept = model.currentAI, model.leftoverBytes > 0 {
             HStack {
-              Text("Apple Intelligence is off, but these models are still on disk.").foregroundStyle(.secondary)
+              Text(kept.isEmpty
+                ? "Apple Intelligence is off, but these models are still on disk."
+                : "The features you kept don't need \(UISize.of(model.leftoverBytes)) of these models.")
+                .foregroundStyle(.secondary)
               Spacer()
               Button("Delete Models") { model.deleteLeftoverModels() }
             }
@@ -329,11 +438,15 @@ struct TweakGroupView: View {
   let group: TweakGroup
 
   var tweaks: [Tweak] { Tweaks.all.filter { $0.group == group } }
+  var graphTweak: Tweak? { tweaks.first { $0.id == KnowledgeGraph.key && $0.supported } }
 
   var body: some View {
     Form {
+      if let graphTweak {
+        Section { KnowledgeGraphPrivacyRow(tweak: graphTweak) }
+      }
       Section {
-        ForEach(tweaks) { TweakRow(tweak: $0) }
+        ForEach(tweaks.filter { $0.id != graphTweak?.id }) { TweakRow(tweak: $0) }
       } header: {
         Text(L(group.summary)).font(.body).foregroundStyle(.secondary).textCase(nil)
       } footer: {

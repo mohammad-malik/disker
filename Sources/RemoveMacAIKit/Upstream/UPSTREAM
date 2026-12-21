@@ -1,4 +1,4 @@
 repository: https://github.com/omlahore/RemoveMacAI
-ref: v1.2.2
-commit: 12cef181676e622be65be8cd721993d802395c14
-patches: 0001-review-sheet-includes-undone-tweaks.patch 0002-review-sheet-rows-read-as-a-list.patch
+ref: v1.4.0
+commit: 77cbe3dc20c643e697c3eb9b08f43da978f5a0c3
+patches: 0001-review-sheet-includes-undone-tweaks.patch 0002-review-sheet-rows-read-as-a-list.patch 0003-no-network-and-no-update-check.patch

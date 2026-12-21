@@ -25,7 +25,8 @@ fail=0
 # it on whichever grep this is.
 #
 # Then the files allowed to reference the symbol: where it is defined, upstream's App scene
-# (which Disker does not use), and the self-test.
+# (which Disker does not use), the self-test, and the command-line entry point (`main.swift`,
+# which Disker's build leaves out).
 tripwire() {
     local pattern="$1" sample="$2" why="$3"
     shift 3
@@ -53,7 +54,7 @@ tripwire 'URLSession|URLRequest' \
 tripwire "${EDGE}Updates\." \
     '      switch await Updates.latest() {' \
     "RemoveMacAI's update check, outside its App scene, would offer RemoveMacAI downloads inside Disker." \
-    Updates.swift App/RemoveMacAIApp.swift SelfTest.swift
+    Updates.swift App/RemoveMacAIApp.swift SelfTest.swift main.swift
 tripwire "${EDGE}CommandLineTool\." \
     '    let path = CommandLineTool.path' \
     "RemoveMacAI's command-line installer, outside its App scene, would install a tool from Disker." \

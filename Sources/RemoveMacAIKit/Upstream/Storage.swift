@@ -209,6 +209,7 @@ enum Storage {
 
   static func clean(_ items: [StorageItem]) -> CleanResult {
     var result = CleanResult()
+    var adminPaths: [String] = []
     var adminCommands: [String] = []
     let trash = home + "/.Trash"
     for item in items {
@@ -228,9 +229,7 @@ enum Storage {
               result.protectedBytes += size(path)
               continue
             }
-            let name = (path as NSString).lastPathComponent
-            let target = trash + "/" + uniqueName(name, in: trash)
-            adminCommands.append("/bin/mv -f \(Shell.quote(path)) \(Shell.quote(target))")
+            adminPaths.append(path)
           }
         }
       case .simulators:
@@ -240,6 +239,7 @@ enum Storage {
         for date in item.paths { adminCommands.append("/usr/bin/tmutil deletelocalsnapshots \(Shell.quote(date))") }
       }
     }
+    adminCommands = trashMoves(adminPaths, to: trash) + adminCommands
     if !adminCommands.isEmpty {
       let run = Shell.admin(adminCommands, prompt: String(localized: "RemoveMacAI needs your password to move items only an administrator can change."))
       if !run.ok { result.problems.append(Shell.adminError(run)) }
@@ -247,10 +247,22 @@ enum Storage {
     return result
   }
 
-  static func uniqueName(_ name: String, in folder: String) -> String {
+  /// The moves run later, in one batch, so a name picked for one item isn't in
+  /// the Trash yet. Each pick is reserved so a same-named item gets another.
+  static func trashMoves(_ paths: [String], to trash: String) -> [String] {
+    var reserved = Set<String>()
+    return paths.map { path in
+      let name = uniqueName((path as NSString).lastPathComponent, in: trash, avoiding: reserved)
+      reserved.insert(name.lowercased())
+      return "/bin/mv -f \(Shell.quote(path)) \(Shell.quote(trash + "/" + name))"
+    }
+  }
+
+  /// `taken` holds lowercased names, since most Mac volumes ignore case.
+  static func uniqueName(_ name: String, in folder: String, avoiding taken: Set<String> = []) -> String {
     var candidate = name
     var n = 2
-    while FileManager.default.fileExists(atPath: folder + "/" + candidate) {
+    while FileManager.default.fileExists(atPath: folder + "/" + candidate) || taken.contains(candidate.lowercased()) {
       let ext = (name as NSString).pathExtension
       let base = (name as NSString).deletingPathExtension
       candidate = ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)"

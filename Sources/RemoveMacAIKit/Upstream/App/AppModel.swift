@@ -3,7 +3,7 @@ import Observation
 import SwiftUI
 
 enum Page: Hashable {
-  case overview, intelligence, group(TweakGroup), background, storage, changes
+  case overview, intelligence, group(TweakGroup), background, storage, changes, pro
 
   var title: String {
     switch self {
@@ -13,6 +13,7 @@ enum Page: Hashable {
     case .background: return "Background Items"
     case .storage: return "Storage"
     case .changes: return "Undo"
+    case .pro: return "RemoveMacAI Pro"
     }
   }
 
@@ -24,6 +25,7 @@ enum Page: Hashable {
     case .background: return "gearshape.2"
     case .storage: return "internaldrive"
     case .changes: return "arrow.uturn.backward"
+    case .pro: return "star.circle"
     }
   }
 }
@@ -46,7 +48,6 @@ final class AppModel {
   var modelsAvailable = true
   var loadingModels = true
   var journal = Engine.loadJournal()
-  var slowedUpdate: String?
 
   // What the person wants.
   var wanted: Set<String> = []
@@ -83,6 +84,8 @@ final class AppModel {
 
   static weak var shared: AppModel?
 
+  var updateReset: [Tweak] = []
+
   init() {
     reload(resetChoices: true)
     AppModel.shared = self
@@ -94,8 +97,11 @@ final class AppModel {
   func setMoreTools(_ on: Bool) {
     showMoreTools = on
     UserDefaults.standard.set(on, forKey: Self.moreToolsKey)
-    if !on, let page, page != .overview, page != .intelligence, page != .changes { self.page = .overview }
+    if !on, let page, page != .overview, page != .intelligence, page != .changes, page != .pro { self.page = .overview }
   }
+
+  /// Disker checks for its own releases, never RemoveMacAI's, so there is no weekly check here.
+  var weeklyUpdates = false
 
   func openWelcome() {
     welcomePage = 0
@@ -116,10 +122,9 @@ final class AppModel {
   var states: [String: TweakState] = [:]
 
   func reload(resetChoices: Bool) {
-    snapshot = Snapshot()
-    states = Dictionary(uniqueKeysWithValues: Tweaks.all.map { ($0.id, snapshot.state($0)) })
     journal = Engine.loadJournal()
-    slowedUpdate = PendingUpdate.slowedBy(snapshot.profile)
+    snapshot = Snapshot(knowledgeGraph: states[KnowledgeGraph.key] ?? .notApplied)
+    states = Dictionary(uniqueKeysWithValues: Tweaks.all.map { ($0.id, snapshot.state($0)) })
     if resetChoices {
       wanted = Set(states.filter { $0.value == .applied }.map(\.key))
       touched = []
@@ -128,6 +133,25 @@ final class AppModel {
     }
     loadBackground()
     loadModels()
+    loadKnowledgeGraph()
+  }
+
+  private var graphReads = 0
+
+  func loadKnowledgeGraph() {
+    guard let tweak = Tweaks.tweak(KnowledgeGraph.key), tweak.supported else { return }
+    let journaled = journal.entries[KnowledgeGraph.key] != nil
+    graphReads += 1
+    let read = graphReads
+    Task {
+      let state = await Task.detached { KnowledgeGraph.state(journaled: journaled) }.value
+      guard read == graphReads else { return }
+      snapshot.knowledgeGraph = state
+      states[tweak.id] = state
+      if !touched.contains(tweak.id) {
+        if state == .applied { wanted.insert(tweak.id) } else { wanted.remove(tweak.id) }
+      }
+    }
   }
 
   func loadModels() {
@@ -150,6 +174,12 @@ final class AppModel {
   }
 
   var modelTotal: Int64 { modelBytes.values.reduce(0, +) }
+
+  /// Models on disk that no kept feature needs, so they can go.
+  var leftoverBytes: Int64 {
+    guard let kept = currentAI else { return 0 }
+    return Catalog.setsToRemove(keeping: kept).reduce(0) { $0 + (modelBytes[$1] ?? 0) }
+  }
 
   /// The size of these sets, or nil unless every one of them has a reading.
   func modelBytes(_ sets: [String]) -> Int64? { Models.total(sets, read: { self.modelBytes[$0] }) }
@@ -200,6 +230,8 @@ final class AppModel {
   }
 
   var appliedCount: Int { states.values.filter { $0 == .applied }.count }
+  /// Changes when the knowledge graph views should count again.
+  var graphRefresh: [String] { [String(appliedCount), String(describing: states[KnowledgeGraph.key]), String(run == nil)] }
   var availableCount: Int { Tweaks.all.filter { let s = state($0); return s != .unsupported && s != .managed }.count }
 
   /// Tweaks whose wanted state differs from the Mac.
@@ -224,7 +256,19 @@ final class AppModel {
     return (tweaks.filter { wanted.contains($0.id) }.count, tweaks.count)
   }
 
+  func checkUpdateReset() { updateReset = Pro.resetByUpdate(state: state) }
+
+  func putBackUpdateReset() {
+    updateReset.forEach { toggle($0, true) }
+    updateReset = []
+    DispatchQueue.main.async { self.reviewing = true }
+  }
+
   func discard() { reload(resetChoices: true) }
+
+  func installNewProfile() {
+    if pendingCount == 0 { apply() } else { reviewing = true }
+  }
 
   func plan() -> Plan { Plan.make(wanted: wanted, ai: targetAI, undo: touched, snapshot: snapshot) }
 
