@@ -51,19 +51,16 @@ struct CleanUpView: View {
             confirmationTitle, isPresented: $cleanUp.confirmingRun,
             presenting: cleanUp.runnablePreview
         ) { _ in
-            Button(confirmationButton, role: .destructive) { cleanUp.run() }
+            Button(confirmationButton, role: cleanUp.operation == .optimize ? nil : .destructive) { cleanUp.run() }
             Button("Cancel", role: .cancel) {}
         } message: { preview in
             Text(confirmationMessage(preview))
         }
         // Clean in Terminal deletes as permanently as Clean here, so it gets the same
-        // destructive confirmation, not a softer one for leaving the app.
+        // destructive confirmation, not a softer one for leaving the app. It is optional:
+        // Clean finishes here; Terminal is only the way to include system caches.
         .alert(handoffTitle, isPresented: $cleanUp.confirmingHandoff) {
-            Button(
-                cleanUp.operation.deletesPermanently && cleanUp.operation != .installer
-                    ? "Delete Permanently in Terminal" : "Open Terminal",
-                role: cleanUp.operation.deletesPermanently ? .destructive : nil
-            ) { cleanUp.handOffToTerminal() }
+            Button("Delete Permanently in Terminal", role: .destructive) { cleanUp.handOffToTerminal() }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(handoffMessage)
@@ -307,12 +304,26 @@ struct CleanUpView: View {
         switch preview.operation {
         case .clean: return "Permanently delete \(bytes) of caches and logs?"
         case .purge: return "Permanently delete \(preview.paths.count) build folders (\(bytes))?"
-        default: return ""
+        case .installer:
+            let chosen = preview.paths.filter { cleanUp.installerSelection.contains($0.path) }
+            let total = chosen.reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }.formattedBytes
+            return chosen.count == 1
+                ? "Move \((chosen[0].path as NSString).lastPathComponent) to the Trash?"
+                : "Move \(chosen.count) installers (\(total)) to the Trash?"
+        case .uninstall:
+            let apps = cleanUp.selectedApps
+            return apps.count == 1 ? "Uninstall \(apps[0].name)?" : "Uninstall \(apps.count) apps?"
+        case .optimize: return "Optimize your Mac?"
         }
     }
 
     private var confirmationButton: String {
-        "Delete Permanently"
+        switch cleanUp.operation {
+        case .clean, .purge: return "Delete Permanently"
+        case .installer: return "Move to Trash"
+        case .uninstall: return "Uninstall"
+        case .optimize: return "Optimize"
+        }
     }
 
     /// The same figure the Review header shows, from the same matcher.
@@ -347,46 +358,43 @@ struct CleanUpView: View {
         switch preview.operation {
         case .clean:
             lines += cleanWarnings(preview, inTerminal: false)
+            lines.append("Protected locations are always skipped.")
         case .purge:
             lines.append("Mole deletes these folders permanently. Your projects' tools can rebuild them, but they don't go to the Trash.")
             lines.append("Mole skips projects you worked on recently.")
-        default:
-            break
+            lines.append("Protected locations are always skipped.")
+        case .installer:
+            lines.append("You can put them back from the Trash until you empty it.")
+        case .uninstall:
+            let removals = preview.paths.filter(MolePreview.isUninstallRemoval)
+            let bytes = removals.reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }.formattedBytes
+            lines.append("Disker moves the \(cleanUp.selectedApps.count == 1 ? "app" : "apps") and \(max(removals.count - cleanUp.selectedApps.count, 0)) related items (\(bytes)) to the Trash. Personal data Mole keeps stays where it is.")
+            if removals.contains(where: { $0.section == MolePreview.UninstallSection.system }) {
+                lines.append("Some files belong to the system, so macOS asks for an administrator password to move them.")
+            }
+            if cleanUp.selectedApps.contains(where: \.isHomebrew) {
+                lines.append("Homebrew is also told the app is gone, so it doesn't install it again.")
+            }
+        case .optimize:
+            lines.append("Mole refreshes caches and services and repairs what its checks found. Nothing is deleted that you'd want back.")
+            let steps = OptimizeAdminSteps.steps(in: preview.categories)
+            if !steps.isEmpty {
+                lines.append("To \(steps.map(\.phrase).formatted(.list(type: .and))), macOS asks for an administrator password first. If you cancel it, the rest still runs.")
+            }
         }
-        lines.append("Protected locations are always skipped.")
         return lines.joined(separator: "\n\n")
     }
 
     private var handoffTitle: String {
-        switch cleanUp.operation {
-        case .uninstall:
-            let count = cleanUp.selectedApps.count
-            return count == 1 ? "Uninstall \(cleanUp.selectedApps[0].name) in Terminal?" : "Uninstall \(count) apps in Terminal?"
-        case .installer: return "Choose installers to remove in Terminal?"
-        case .optimize: return "Optimize in Terminal?"
-        case .clean:
-            guard let preview = cleanUp.handoffPreview else { return "Clean in Terminal?" }
-            return "Permanently delete \(reviewedBytes(preview).formattedBytes) of caches and logs in Terminal?"
-        case .purge: return "Remove project files in Terminal?"
-        }
+        guard let preview = cleanUp.handoffPreview else { return "Clean in Terminal?" }
+        return "Permanently delete \(reviewedBytes(preview).formattedBytes) of caches and logs in Terminal?"
     }
 
     private var handoffMessage: String {
         let command = cleanUp.terminalCommand()
-        switch cleanUp.operation {
-        case .uninstall:
-            return "Mole asks you to confirm in Terminal before it removes anything, and lets you choose whether to keep personal data. Removed apps and their files go to the Trash.\n\n\(command)"
-        case .installer:
-            return "Mole lists the installers in Terminal for you to pick from. The ones you choose are deleted permanently, not moved to the Trash.\n\n\(command)"
-        case .optimize:
-            return "Most optimizations need your administrator password, which Mole asks for in Terminal. Disker never handles your password.\n\n\(command)"
-        case .clean:
-            guard let preview = cleanUp.handoffPreview else { return command }
-            let lines = cleanWarnings(preview, inTerminal: true) + ["Protected locations are always skipped.", command]
-            return lines.joined(separator: "\n\n")
-        case .purge:
-            return "Mole lets you choose which build folders to delete. They are deleted permanently.\n\n\(command)"
-        }
+        guard let preview = cleanUp.handoffPreview else { return command }
+        let lines = cleanWarnings(preview, inTerminal: true) + ["Protected locations are always skipped.", command]
+        return lines.joined(separator: "\n\n")
     }
 }
 
@@ -408,18 +416,17 @@ struct HonestyNote: View {
                 systemImage: "exclamationmark.triangle")
         case .uninstall:
             Label(
-                "You review the plan here, then Mole asks you to confirm in Terminal. "
-                    + "Removed apps go to the Trash.",
+                "Apps and their files move to the Trash, so you can put them back. "
+                    + "Personal data stays unless you remove it yourself.",
                 systemImage: "info.circle")
         case .installer:
             Label(
-                "You preview the list here, then choose what to remove in Terminal. "
-                    + "Installers are deleted permanently.",
+                "You choose which installers go. They move to the Trash, so you can put them back.",
                 systemImage: "info.circle")
         case .optimize:
             Label(
-                "You preview the changes here, then Mole runs them in Terminal, where it asks "
-                    + "for your administrator password.",
+                "A few steps need an administrator password. macOS asks for it; "
+                    + "if you cancel, the rest still runs.",
                 systemImage: "info.circle")
         }
     }

@@ -255,60 +255,40 @@ public enum MoleOutputParser {
         return entries
     }
 
-    // MARK: - Installers
-
-    private static let installerRowPattern = try! NSRegularExpression(
-        pattern: "^(?:[➤▸▶›❯]\\s*)?[○●◉✓]\\s+(.+?)\\s{2,}([0-9.]+\\s*(?:TB|GB|MB|KB|B))\\s*\\|\\s*(.+)$")
-
-    private static let selectorCountPattern = try! NSRegularExpression(
-        pattern: "\\[[0-9]+/([0-9]+)\\]")
-
-    /// Rows of Mole's installer selector, which is the only listing `installer` prints.
-    /// Returns the rows and, when the selector says there are more than it drew, the total.
-    public static func installerCandidates(in output: String) -> (entries: [MolePathEntry], total: Int?) {
-        var entries: [MolePathEntry] = []
-        var seen: Set<String> = []
-        var total: Int?
-        for rawLine in output.split(separator: "\n") {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            let range = NSRange(line.startIndex..<line.endIndex, in: line)
-            if total == nil, line.contains("Select Installers"),
-                let match = selectorCountPattern.firstMatch(in: line, range: range),
-                let numberRange = Range(match.range(at: 1), in: line)
-            {
-                total = Int(line[numberRange])
-            }
-            guard let match = installerRowPattern.firstMatch(in: line, range: range),
-                let nameRange = Range(match.range(at: 1), in: line),
-                let sizeRange = Range(match.range(at: 2), in: line),
-                let placeRange = Range(match.range(at: 3), in: line)
-            else { continue }
-            let name = String(line[nameRange]).trimmingCharacters(in: .whitespaces)
-            let place = String(line[placeRange]).trimmingCharacters(in: .whitespaces)
-            // The selector redraws as it pages, so the same row can appear more than once.
-            guard seen.insert(name + "|" + place).inserted else { continue }
-            entries.append(
-                MolePathEntry(
-                    section: place, path: name, size: firstSize(in: String(line[sizeRange]))?.bytes))
-        }
-        return (entries, total)
-    }
-
     // MARK: - Uninstall plan
 
-    /// The "Files to be removed" and "Personal data kept" lists of `uninstall --dry-run`.
+    /// The plan `uninstall --dry-run` prints, one entry per path, filed by what happens to it.
+    ///
+    ///     Files to be removed:
+    ///     ◎ FreeScaler , 102.2MB
+    ///       ✓ /Applications/FreeScaler.app , 102.2MB
+    ///       ◎ System: /Library/LaunchDaemons/it.murus.helper.plist
+    ///       ◎ Review only: /private/var/db/receipts/it.murus.FreeScaler.bom , 45KB
+    ///
+    ///     Personal data kept:
+    ///       ⊙ ~/Library/Containers/it.murus.FreeScaler
+    ///
+    /// `✓` rows are removed, `System:` rows are removed with an administrator password, and
+    /// `Review only:` rows are left alone. Rows under "Files to be removed" carry the app
+    /// named by the header above them. A row in a shape Disker doesn't know is skipped, and
+    /// so never removed.
     public static func uninstallPlan(in output: String, home: String = NSHomeDirectory())
         -> [MolePathEntry]
     {
+        typealias Section = MolePreview.UninstallSection
         var entries: [MolePathEntry] = []
-        var section: String?
+        var heading: String?
+        var app: String?
         for rawLine in output.split(separator: "\n") {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.hasSuffix(":"), !line.hasPrefix("/"), !line.hasPrefix("~") {
-                section = String(line.dropLast())
+            if line.hasSuffix(":"), !line.hasPrefix("/"), !line.hasPrefix("~"),
+                let first = line.first, first.isLetter
+            {
+                heading = String(line.dropLast())
+                app = nil
                 continue
             }
-            guard let section, let first = line.first,
+            guard let heading, let first = line.first,
                 first == "✓" || first == "⊙" || first == "○" || first == "◎"
             else { continue }
             var body = line.dropFirst().trimmingCharacters(in: .whitespaces)
@@ -317,12 +297,69 @@ public enum MoleOutputParser {
                 size = firstSize(in: String(body[comma.upperBound...]))?.bytes
                 body = String(body[..<comma.lowerBound])
             }
+            let removing = heading.lowercased().contains("to be removed")
             // The per-app header ("◎ Slack [Brew] , 109.6MB") names the app, not a path.
+            if removing, first == "◎", !body.hasPrefix("/"), !body.hasPrefix("~"),
+                !body.hasPrefix("System:"), !body.hasPrefix("Review only:")
+            {
+                app = body.replacingOccurrences(of: " [Brew]", with: "")
+                    .trimmingCharacters(in: .whitespaces)
+                continue
+            }
+            let section: String
+            if removing {
+                if first == "✓" {
+                    section = Section.removed
+                } else if first == "◎", body.hasPrefix("System:") {
+                    section = Section.system
+                    body = body.dropFirst("System:".count).trimmingCharacters(in: .whitespaces)
+                } else if first == "◎", body.hasPrefix("Review only:") {
+                    section = Section.reviewOnly
+                    body = body.dropFirst("Review only:".count).trimmingCharacters(in: .whitespaces)
+                } else {
+                    continue
+                }
+            } else if heading.lowercased().contains("kept") {
+                section = Section.kept
+            } else {
+                // "Personal data to remove" only appears when Mole is asked to include it,
+                // which Disker never does. Anything else unknown is not acted on either.
+                continue
+            }
             guard body.hasPrefix("/") || body.hasPrefix("~") else { continue }
             entries.append(
-                MolePathEntry(section: section, path: expandTilde(body, home: home), size: size))
+                MolePathEntry(
+                    section: section, path: expandTilde(body, home: home), size: size,
+                    group: removing ? app : nil))
         }
         return entries
+    }
+
+    /// Why Mole would not plan an uninstall, in its own words, e.g. "Malwarebytes requires
+    /// the official Malwarebytes uninstaller". Nil when it gave no such reason.
+    public static func uninstallRefusal(in output: String) -> String? {
+        output.split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { $0.contains("requires the official") && $0.contains("uninstaller") }
+            .map { line in
+                var text = line
+                if let first = text.first, itemKind(for: first) != nil || first == "◎" {
+                    text = text.dropFirst().trimmingCharacters(in: .whitespaces)
+                }
+                return text
+            }
+    }
+
+    // MARK: - Optimize summary
+
+    /// The lines of Optimize's closing banner, e.g. "Applied 5 optimizations" and
+    /// "10 unchanged | 2 skipped". Empty when there is no banner.
+    public static func optimizeSummary(in output: String) -> [String] {
+        let lines = output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        let rules = lines.indices.filter { lines[$0].count >= 10 && lines[$0].allSatisfy { $0 == "=" } }
+        guard rules.count >= 2 else { return [] }
+        let body = lines[(rules[rules.count - 2] + 1)..<rules[rules.count - 1]]
+        return body.filter { !$0.isEmpty }
     }
 
     // MARK: - Sizes

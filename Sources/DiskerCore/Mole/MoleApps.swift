@@ -58,15 +58,23 @@ public struct MoleApp: Sendable, Identifiable, Hashable, Decodable {
             && !name.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
     }
 
-    /// The list Disker offers: apps it can pass to Mole safely, without Disker itself. Disker
-    /// is matched by bundle identifier and by its real location, so a copy reached through a
-    /// link is still recognised.
+    /// Apple's own apps, which macOS needs or reinstalls: anything under `/System`, and
+    /// anything with an Apple bundle identifier.
+    public var isSystemApp: Bool {
+        let path = Self.canonical(self.path)
+        if path.hasPrefix("/System/") && !path.hasPrefix("/System/Volumes/Data/") { return true }
+        return bundleID?.lowercased().hasPrefix("com.apple.") == true
+    }
+
+    /// The list Disker offers: apps it can pass to Mole safely, without Disker itself and
+    /// without Apple's own apps. Disker is matched by bundle identifier and by its real
+    /// location, so a copy reached through a link is still recognised.
     public static func offerable(
         _ apps: [MoleApp], excludingBundleID bundleID: String?, path: String
     ) -> [MoleApp] {
         let own = canonical(path)
         return apps.filter { app in
-            guard app.hasSafeUninstallName else { return false }
+            guard app.hasSafeUninstallName, !app.isSystemApp else { return false }
             if let bundleID, !bundleID.isEmpty, app.bundleID == bundleID { return false }
             return canonical(app.path) != own
         }

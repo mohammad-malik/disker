@@ -210,7 +210,7 @@ public struct MoleRunGate: Sendable {
         return nil
     }
 
-    /// For a Terminal handoff: checks the same things, then spends the authorization. No run
+    /// For Clean's optional Terminal run: checks the same things, then spends the authorization. No run
     /// is tracked, since Terminal owns it from here.
     public mutating func authorizeHandoff(
         _ operation: MoleOperation, current: MoleAuthorization, now: Date = Date()

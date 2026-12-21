@@ -13,6 +13,8 @@ public enum MoleFailure: Error, Sendable, Equatable {
     case cancelled
     /// Mole ran but printed something Disker cannot read, most likely a newer format.
     case unreadable(String)
+    /// Mole declined, in its own words, e.g. an app that needs its maker's uninstaller.
+    case declined(String)
 
     public var title: String {
         switch self {
@@ -21,6 +23,7 @@ public enum MoleFailure: Error, Sendable, Equatable {
         case .exited: return "Mole stopped with an error"
         case .cancelled: return "Stopped"
         case .unreadable: return "Disker couldn't read Mole's answer"
+        case .declined: return "Mole won't do this"
         }
     }
 
@@ -37,6 +40,8 @@ public enum MoleFailure: Error, Sendable, Equatable {
             return "Nothing more was changed after you pressed Stop."
         case .unreadable(let detail):
             return detail
+        case .declined(let reason):
+            return reason
         }
     }
 }
@@ -45,7 +50,7 @@ public enum MoleFailure: Error, Sendable, Equatable {
 ///
 /// Every call here runs Mole without a terminal, and every Mole command was checked for what
 /// it does then (see `MoleOperation`). Previews and listings never change anything. Real runs
-/// are started with `start(_:)` and only for the two commands Mole itself allows unattended.
+/// are started by the Clean Up model, only for the commands Mole itself allows unattended.
 public struct MoleClient: Sendable {
 
     /// Versions whose output the parser has fixtures for.
@@ -140,6 +145,20 @@ public struct MoleClient: Sendable {
 
     // MARK: - Previews
 
+    /// Installers, found by Mole's rules without running Mole. Never changes anything.
+    public func installerPreview(
+        scanner: InstallerScanner = InstallerScanner()
+    ) async -> Result<MolePreview, MoleFailure> {
+        let found = await Task.detached(priority: .userInitiated) { scanner.scan() }.value
+        let log = found.entries.isEmpty
+            ? "No installer files found."
+            : found.entries.map { "\($0.section)\t\($0.path)" }.joined(separator: "\n")
+        return .success(
+            MolePreview(
+                operation: .installer, categories: [], paths: found.entries, summary: nil,
+                notes: [], log: log, identities: found.identities))
+    }
+
     /// A dry run of `configuration`. Never changes anything on disk.
     public func preview(_ configuration: MoleConfiguration) async -> Result<MolePreview, MoleFailure> {
         let operation = configuration.operation
@@ -191,7 +210,7 @@ public struct MoleClient: Sendable {
             return .success(
                 MolePreview(
                     operation: operation, categories: categories, paths: [], summary: nil,
-                    notes: [.adminStepsSkipped], log: log))
+                    notes: [], log: log))
 
         case .purge:
             let paths = MoleOutputParser.purgeCandidates(in: text)
@@ -207,29 +226,26 @@ public struct MoleClient: Sendable {
                     notes: [], log: log))
 
         case .installer:
-            let (paths, total) = MoleOutputParser.installerCandidates(in: text)
-            if paths.isEmpty, !Self.saysNothingFound(text) {
-                return .failure(.unreadable(Self.formatHint))
-            }
-            var notes: [MoleNote] = []
-            if let total, total > paths.count {
-                notes.append(.partialList(shown: paths.count, total: total))
-            }
-            return .success(
-                MolePreview(
-                    operation: operation, categories: [], paths: paths, summary: nil,
-                    notes: notes, log: log))
+            // Disker scans for installers itself (see `preview(_:)`'s caller); Mole's
+            // installer command only draws an interactive selector.
+            return .failure(.unreadable(Self.formatHint))
 
         case .uninstall:
             let paths = MoleOutputParser.uninstallPlan(in: text)
             // A plan with nothing Disker can recognise as being removed is not a plan.
             guard paths.contains(where: MolePreview.isUninstallRemoval) else {
+                if let refusal = MoleOutputParser.uninstallRefusal(in: text) {
+                    return .failure(.declined(refusal + ". Use the uninstaller that came with it."))
+                }
                 return .failure(.unreadable(Self.formatHint))
             }
+            // Each path as it is now, so the run can tell if one was replaced meanwhile.
+            let identities = FileIdentity.capture(
+                paths.filter(MolePreview.isUninstallRemoval).map(\.path))
             return .success(
                 MolePreview(
                     operation: operation, categories: [], paths: paths, summary: nil,
-                    notes: [], log: log))
+                    notes: [], log: log, identities: identities))
         }
     }
 
@@ -283,7 +299,7 @@ public struct MoleClient: Sendable {
     }
 
     /// The last few meaningful lines, which is where Mole explains a failure.
-    static func tail(of text: String, lines: Int = 4) -> String {
+    public static func tail(of text: String, lines: Int = 4) -> String {
         text.split(separator: "\n")
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty && !$0.allSatisfy { $0 == "=" } }
