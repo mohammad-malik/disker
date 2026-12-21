@@ -10,8 +10,32 @@ import SwiftUI
 struct UninstallAppsView: View {
     @Bindable var cleanUp: CleanUpModel
 
-    @State private var search = ""
-    @State private var sortOrder = [KeyPathComparator(\AppRow.name, comparator: .localizedStandard)]
+    // Scene storage, so the search and sort survive a visit to another section, which
+    // rebuilds this view.
+    @SceneStorage("UninstallSearch") private var search = ""
+    @SceneStorage("UninstallSortColumn") private var sortColumn = "name"
+    @SceneStorage("UninstallSortAscending") private var sortAscending = true
+
+    private var sortOrder: Binding<[KeyPathComparator<AppRow>]> {
+        Binding(
+            get: {
+                let order: SortOrder = sortAscending ? .forward : .reverse
+                switch sortColumn {
+                case "source": return [KeyPathComparator(\AppRow.source, order: order)]
+                case "size": return [KeyPathComparator(\AppRow.size, order: order)]
+                default: return [KeyPathComparator(\AppRow.name, comparator: .localizedStandard, order: order)]
+                }
+            },
+            set: { comparators in
+                guard let first = comparators.first else { return }
+                sortAscending = first.order == .forward
+                switch first.keyPath {
+                case \AppRow.source: sortColumn = "source"
+                case \AppRow.size: sortColumn = "size"
+                default: sortColumn = "name"
+                }
+            })
+    }
 
     struct AppRow: Identifiable {
         let app: MoleApp
@@ -35,6 +59,15 @@ struct UninstallAppsView: View {
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 10)
+
+            if let notice = cleanUp.notice {
+                Label(notice, systemImage: "arrow.counterclockwise")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 8)
+            }
 
             content
             Divider()
@@ -63,7 +96,7 @@ struct UninstallAppsView: View {
                 Button("Try Again") { cleanUp.loadApps(force: true) }
             }
         case .loaded:
-            Table(rows, selection: $cleanUp.selectedAppPaths, sortOrder: $sortOrder) {
+            Table(rows, selection: $cleanUp.selectedAppPaths, sortOrder: sortOrder) {
                 TableColumn("Name", value: \.name, comparator: .localizedStandard) { row in
                     HStack(spacing: 8) {
                         Image(nsImage: NSWorkspace.shared.icon(forFile: row.app.path))
@@ -99,7 +132,7 @@ struct UninstallAppsView: View {
         return apps
             .filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.uninstallName.localizedCaseInsensitiveContains(query) }
             .map(AppRow.init)
-            .sorted(using: sortOrder)
+            .sorted(using: sortOrder.wrappedValue)
     }
 
     private var footer: some View {
@@ -115,11 +148,12 @@ struct UninstallAppsView: View {
             .foregroundStyle(.secondary)
             Spacer()
             Button("Refresh") { cleanUp.loadApps(force: true) }
+                .disabled(cleanUp.isBusy)
             Button("Preview Uninstall") { cleanUp.preview() }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .keyboardShortcut(.defaultAction)
-                .disabled(selected.isEmpty)
+                .disabled(selected.isEmpty || cleanUp.isBusy)
         }
     }
 }

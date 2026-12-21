@@ -37,6 +37,22 @@ struct ClickCatcher: NSViewRepresentable {
         var onMove: ((CGPoint?) -> Void)?
 
         private var trackingArea: NSTrackingArea?
+        private var resignObserver: NSObjectProtocol?
+
+        /// The tracking area only reports while the window is key, so no mouse-exit arrives
+        /// when another window takes focus with the pointer over the chart. Clearing the hover
+        /// here keeps the inspector from describing a wedge nobody is pointing at.
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
+            resignObserver = nil
+            guard let window else { return }
+            resignObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification, object: window, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.onMove?(nil) }
+            }
+        }
 
         override func updateTrackingAreas() {
             super.updateTrackingAreas()

@@ -17,8 +17,36 @@ enum DebloatWindow {
     }
 }
 
+/// Asks before quitting while Mole is deleting, and keeps Disker alive until Mole has
+/// stopped. Quitting straight away sent only Mole's first interrupt, and the escalation
+/// scheduled after it died with the app.
+final class DiskerAppDelegate: NSObject, NSApplicationDelegate {
+    weak var cleanUp: CleanUpModel?
+
+    @MainActor
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let cleanUp, cleanUp.isRunning else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "Mole is still cleaning up"
+        alert.informativeText =
+            "Quitting stops Mole. Files it has already deleted stay deleted."
+        alert.addButton(withTitle: "Stop and Quit")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons.first?.hasDestructiveAction = true
+        guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+        cleanUp.stopRun()
+        Task { @MainActor in
+            // MoleProcess escalates to SIGKILL after six seconds, so this ends.
+            while cleanUp.isRunning { try? await Task.sleep(for: .milliseconds(200)) }
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+}
+
 @main
 struct DiskerApp: App {
+    @NSApplicationDelegateAdaptor(DiskerAppDelegate.self) private var appDelegate
     @State private var model = AppModel()
     @State private var appearance = AppearanceController()
 
@@ -26,7 +54,10 @@ struct DiskerApp: App {
         WindowGroup {
             ContentView(model: model, appearance: appearance)
                 .frame(minWidth: 940, minHeight: 620)
-                .task { appearance.start() }
+                .task {
+                    appDelegate.cleanUp = model.cleanUp
+                    appearance.start()
+                }
         }
         .defaultSize(width: 1360, height: 880)
         // No `.hiddenTitleBar`: a standard window is what gets the floating glass toolbar,
@@ -344,10 +375,12 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        // Short enough to show whole, so it never scrolls. Without this the grouped form
-        // reported an ideal height a little under its content and grew a scroll bar.
+        // Short enough to show whole, so it never scrolls. Sized to its content rather than a
+        // fixed height, which left an empty band once Full Disk Access was on and its help
+        // row went away.
         .scrollDisabled(true)
-        .frame(width: 480, height: 492)
+        .frame(width: 480)
+        .fixedSize(horizontal: false, vertical: true)
         .onAppear { model.refreshFullDiskAccess() }
     }
 

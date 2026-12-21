@@ -21,7 +21,14 @@ struct RecommendationsPanel: View {
     /// as they leave the screen, and per-row `@State` went with them, collapsing groups the
     /// user had just opened. Keyed on the cluster's stable id, not on its members, whose ids
     /// are fresh on every analysis pass.
-    @State private var expanded: Set<String> = []
+    ///
+    /// Scene storage rather than `@State`, so the open families are still open after a visit
+    /// to another section, which rebuilds this view.
+    @SceneStorage("RecommendationsExpanded") private var expandedStorage = ""
+    private var expanded: Set<String> {
+        get { Set(expandedStorage.split(separator: "\n").map(String.init)) }
+        nonmutating set { expandedStorage = newValue.sorted().joined(separator: "\n") }
+    }
     @Environment(\.openWindow) private var openWindow
 
     /// A review-tier item waiting on its confirmation. Safe items act on the click with ⌘Z;
@@ -70,7 +77,8 @@ struct RecommendationsPanel: View {
         .confirmationDialog(
             reviewTitle, isPresented: reviewBinding, titleVisibility: .visible, presenting: pendingReview
         ) { item in
-            Button("Move to Trash") { model.act(on: item) }
+            Button("Move to Trash", role: .destructive) { model.act(on: item) }
+                .disabled(!model.canPerformDestructiveActions)
             Button("Show in Finder") {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
             }
@@ -104,14 +112,22 @@ struct RecommendationsPanel: View {
         return VStack(alignment: .leading, spacing: 4) {
             Text(safe > 0 ? "\(safe.formattedBytes) can be removed safely" : "Nothing removable without a look")
                 .font(.title3.weight(.semibold))
+            // Emptying the Trash is the one suggestion ⌘Z cannot reverse, so the promise is
+            // narrowed whenever it is on the list.
             Text(
                 (review > 0 ? "\(review.formattedBytes) more is worth reviewing. " : "")
-                    + "Everything goes to the Trash, so ⌘Z brings it back.")
+                    + (listsEmptyTrash
+                        ? "Everything except emptying the Trash goes to the Trash, so ⌘Z brings it back."
+                        : "Everything goes to the Trash, so ⌘Z brings it back."))
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }
         .monospacedDigit()
         .padding(.vertical, 6)
+    }
+
+    private var listsEmptyTrash: Bool {
+        model.recommendations.contains { $0.action == .emptyTrash }
     }
 
     /// The model figure when there is one worth offering. Not a tier of its own: the
@@ -232,7 +248,7 @@ private struct ClusterRow: View {
                 .frame(width: 20)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(cluster.title)
+                Text(RecommendationText.sentenceCased(cluster.title))
                     .font(.callout.weight(.medium))
                     .lineLimit(1)
                 // Names the biggest one rather than repeating the count. It is the member
@@ -260,6 +276,7 @@ private struct ClusterRow: View {
                 Image(systemName: "trash")
             }
             .buttonStyle(.borderless)
+            .disabled(!model.canPerformDestructiveActions)
             .help("Move all \(cluster.items.count) to Trash — undo with ⌘Z")
             .accessibilityLabel("Move all \(cluster.items.count) to Trash")
         }
@@ -272,6 +289,7 @@ private struct ClusterRow: View {
             Button("Move All \(cluster.items.count) to Trash", role: .destructive) {
                 model.requestTrashing(of: cluster)
             }
+            .disabled(!model.canPerformDestructiveActions)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(
@@ -326,6 +344,7 @@ private struct RecommendationRow: View {
                 Image(systemName: actionSymbol)
             }
             .buttonStyle(.borderless)
+            .disabled(!model.canPerformDestructiveActions)
             .help(actionHelp)
             .accessibilityLabel("\(actionTitle), \(item.title)")
         }
@@ -343,6 +362,7 @@ private struct RecommendationRow: View {
             }
             Divider()
             Button(actionTitle, role: .destructive) { act(item) }
+                .disabled(!model.canPerformDestructiveActions)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(
@@ -387,5 +407,17 @@ extension Recommendation.Tier {
         case .review: return .orange
         case .informational: return .secondary
         }
+    }
+}
+
+enum RecommendationText {
+    /// Family names are written for use mid-sentence ("rebuildable app caches across 3 apps").
+    /// As a row title the first letter is capitalised, unless the first word is a literal
+    /// name such as `node_modules` or `.venv`, which keeps its spelling.
+    static func sentenceCased(_ text: String) -> String {
+        guard let first = text.first, first.isLowercase else { return text }
+        let firstWord = text.prefix { $0 != " " }
+        if firstWord.contains("_") || firstWord.contains(".") { return text }
+        return first.uppercased() + text.dropFirst()
     }
 }
