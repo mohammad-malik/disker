@@ -104,7 +104,7 @@ struct UninstallAppsView: View {
             Table(rows, selection: $cleanUp.selectedAppPaths, sortOrder: sortOrder) {
                 TableColumn("Name", value: \.name, comparator: .localizedStandard) { row in
                     HStack(spacing: 8) {
-                        Image(nsImage: NSWorkspace.shared.icon(forFile: row.app.path))
+                        Image(nsImage: AppIconCache.icon(for: row.app.path))
                             .resizable()
                             .frame(width: 20, height: 20)
                             .accessibilityHidden(true)
@@ -168,5 +168,21 @@ struct UninstallAppsView: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(selected.isEmpty || cleanUp.isBusy)
         }
+    }
+}
+
+/// App icons, looked up once per path. `NSWorkspace.icon(forFile:)` reads the bundle from
+/// disk on the main thread, and the table asks for every visible row on each render, which
+/// is what held the Uninstall Apps tab for a third of a second when it opened.
+@MainActor
+enum AppIconCache {
+    private static var icons: [String: NSImage] = [:]
+
+    static func icon(for path: String) -> NSImage {
+        if let cached = icons[path] { return cached }
+        let icon = NSWorkspace.shared.icon(forFile: path)
+        icon.size = NSSize(width: 20, height: 20)
+        icons[path] = icon
+        return icon
     }
 }

@@ -22,11 +22,21 @@ struct CleanUpView: View {
     var body: some View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // Steps of one tool cross-fade (Preview → Review → Done). Switching tools does
+            // not: it swaps the page in one frame, the way tabs do in System Settings. A
+            // fade between two different pages double-exposes both layouts and both action
+            // bars, which is what read as jumpy.
+            .transaction(value: cleanUp.operation) { transaction in
+                transaction.animation = nil
+                transaction.disablesAnimations = true
+            }
+            .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: phaseKey)
             // The switcher floats over the content rather than sitting in a strip above it:
-            // whatever scrolls runs underneath, behind the scroll edge effect.
+            // whatever scrolls runs underneath, behind the scroll edge effect. Attached after
+            // the animation so the page's cross-fade never reaches it — animating the glass
+            // container made the whole bar slide in from the side and its pill swell.
             .safeAreaBar(edge: .top) { header }
             .background(.background)
-            .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: phaseKey)
         .onAppear {
             cleanUp.reloadConfigFiles()
             if cleanUp.version == nil { cleanUp.checkInstallation() }
