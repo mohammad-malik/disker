@@ -9,10 +9,14 @@ import SwiftUI
 /// Mole runs only when the user asks. Nothing here starts it at launch or when a view
 /// disappears; the only automatic thing is reading the last preview's figure from the cache.
 ///
-/// Who may run Mole, and against what, is decided by `MoleRunGate`: one preview at a time, no
-/// run while a preview is in flight, and no run or Terminal handoff unless a finished, recent
-/// preview was taken against the same options, apps and settings files as now. Every edit to
-/// those files voids the previews it could change, and so does a change noticed on disk.
+/// Who may run, and against what, is decided by `MoleRunGate`: one preview at a time, no run
+/// while a preview is in flight, and no run unless a finished, recent preview was taken
+/// against the same options, apps and settings files as now. Every edit to those files voids
+/// the previews it could change, and so does a change noticed on disk.
+///
+/// Every tool finishes here. Clean, Purge and Optimize run Mole; Installers and Uninstall are
+/// carried out by Disker, which moves exactly the reviewed paths to the Trash. Anything that
+/// needs an administrator goes through macOS's own password prompt, never a field of ours.
 @MainActor
 @Observable
 final class CleanUpModel {
@@ -35,14 +39,46 @@ final class CleanUpModel {
         var currentStep: String?
         var log = ""
         var isStopping = false
+        /// Installers and Uninstall: the bytes and items chosen, which is what the bar
+        /// measures against instead of the whole preview.
+        var expectedBytes: UInt64?
+        var expectedCount: Int?
+        /// macOS is showing its password prompt, or the administrator step is running.
+        var isWaitingForAdmin = false
+        var adminResults: [AdminStepResult] = []
 
         /// Bytes removed so far against what the preview promised. Nil when the preview had
         /// no figure to measure against.
         var fraction: Double? {
-            let expected = preview.reclaimableBytes
+            if let expectedCount, expectedCount > 0, (expectedBytes ?? 0) == 0 {
+                return min(0.98, Double(tally.removedCount + tally.failedCount) / Double(expectedCount))
+            }
+            let expected = expectedBytes ?? preview.reclaimableBytes
             guard expected > 0 else { return nil }
             return min(0.98, Double(tally.removedBytes) / Double(expected))
         }
+    }
+
+    /// One administrator step and how it went.
+    struct AdminStepResult: Identifiable, Hashable {
+        enum Status: Hashable {
+            case done
+            case failed
+            /// Didn't run, e.g. the password prompt was cancelled.
+            case skipped(String)
+        }
+        let id: String
+        let title: String
+        let status: Status
+    }
+
+    /// Uninstall: Homebrew was asked to forget a cask whose app went to the Trash.
+    struct HomebrewResult: Identifiable, Hashable {
+        var id: String { token }
+        let name: String
+        let token: String
+        /// Nil when Homebrew no longer lists it.
+        let problem: String?
     }
 
     struct RunOutcome {
@@ -55,16 +91,23 @@ final class CleanUpModel {
         let wasStopped: Bool
         let failure: MoleFailure?
         let log: String
+        /// Installers and Uninstall: what Disker moved to the Trash, item by item.
+        var removal: RemovalOutcome?
+        var adminResults: [AdminStepResult] = []
+        var homebrew: [HomebrewResult] = []
 
-        /// What Mole says it freed, preferring its own closing line over Disker's tally. Nil
-        /// when there is no evidence either way, which is not the same as nothing freed.
+        /// What was freed: for a move to the Trash, the reviewed sizes of what moved; for
+        /// Mole, its own closing line over Disker's tally. Nil when there is no evidence
+        /// either way, which is not the same as nothing freed.
         var freedBytes: UInt64? {
+            if let removal { return removal.movedBytes }
             if let end = tally.sessionEnd { return end.bytes }
             if let summary { return summary.bytes }
             return tally.hasEvidence ? tally.removedBytes : nil
         }
 
         var itemCount: Int? {
+            if let removal { return removal.moved.count }
             if let end = tally.sessionEnd { return end.items }
             if let count = summary?.itemCount { return count }
             return tally.hasEvidence ? tally.removedCount : nil
@@ -92,6 +135,16 @@ final class CleanUpModel {
     var selectedAppPaths: Set<String> = [] {
         didSet { if selectedAppPaths != oldValue { forget(.uninstall) } }
     }
+
+    /// Installers: the files ticked in the Review, by path. Set to the default with each
+    /// preview; only paths that preview listed can be removed, whatever this holds.
+    var installerSelection: Set<String> = []
+
+    /// Uninstall: chosen apps that are open now, by name. They must quit first.
+    private(set) var runningSelectedApps: [String] = []
+
+    /// After an uninstall, the app list is read again when the user leaves the Done step.
+    private var appsChangedByRun = false
 
     enum AppsState {
         case notLoaded
@@ -124,9 +177,9 @@ final class CleanUpModel {
     /// Set after a run that changed the disk, so the page can offer to re-scan.
     var diskChangedSinceScan = false
 
-    /// The destructive confirmation, raised by "Clean…" / "Delete…".
+    /// The confirmation every run goes through, raised by the Review's main button.
     var confirmingRun = false
-    /// The Terminal handoff confirmation. Raised only through `requestHandoff()`.
+    /// Clean's optional Terminal run, for system caches. Raised only through `requestHandoff()`.
     var confirmingHandoff = false
     var lastError: String?
 
@@ -140,6 +193,8 @@ final class CleanUpModel {
     private(set) var gate = MoleRunGate()
     private var previewTask: Task<Void, Never>?
     private var runProcess: MoleProcess?
+    /// Set by Stop during a move to the Trash; checked between items.
+    private var removalStop: StopFlag?
     private var logOffset: UInt64 = 0
     /// The settings files as last read, to notice a change made outside Disker.
     private var knownFingerprints: (whitelist: MoleConfigFile.Fingerprint?, purgePaths: MoleConfigFile.Fingerprint?)?
@@ -206,6 +261,11 @@ final class CleanUpModel {
         if case .previewing = phases[operation] { return }
         gate.forget(operation)
         phases[operation] = .idle
+        if operation == .uninstall, appsChangedByRun {
+            appsChangedByRun = false
+            selectedAppPaths = []
+            loadApps(force: true)
+        }
     }
 
     // MARK: - Cached headline
@@ -242,7 +302,11 @@ final class CleanUpModel {
         phases[operation] = .previewing(started: Date())
 
         previewTask = Task { [weak self, client] in
-            let result = await client.preview(configuration)
+            // Installers are found by Disker with Mole's rules; Mole's own command can only
+            // show them in an interactive selector.
+            let result = operation == .installer
+                ? await client.installerPreview()
+                : await client.preview(configuration)
             guard let self else { return }
             self.previewTask = nil
             let succeeded: MolePreview? = if case .success(let preview) = result { preview } else { nil }
@@ -263,6 +327,10 @@ final class CleanUpModel {
             }
             switch result {
             case .success(let preview):
+                if operation == .installer {
+                    self.installerSelection = RemovalPlanner.defaultInstallerSelection(preview)
+                }
+                if operation == .uninstall { self.refreshRunningApps() }
                 self.phases[operation] = .review(preview)
                 self.isInstalled = true
                 if operation == .clean {
@@ -295,20 +363,27 @@ final class CleanUpModel {
     /// The preview a run would act on, if it is still fit to act on. The final word is the
     /// gate's, immediately before the run, against the files as they are then.
     var runnablePreview: MolePreview? {
-        guard operation.runsInApp, case .review(let preview) = phase,
-            preview.executionBlocker == nil, gate.authorized[operation] != nil,
-            Date().timeIntervalSince(preview.takenAt) < Self.previewValidity
-        else { return nil }
-        return preview
-    }
-
-    /// The same, for the operations that finish in Terminal.
-    var handoffPreview: MolePreview? {
         guard case .review(let preview) = phase, preview.executionBlocker == nil,
             gate.authorized[operation] != nil,
             Date().timeIntervalSince(preview.takenAt) < Self.previewValidity
         else { return nil }
-        if operation == .uninstall, !preview.coversApps(selectedApps.map(\.path)) { return nil }
+        switch operation {
+        case .installer:
+            guard !installerSelection.isEmpty else { return nil }
+        case .uninstall:
+            guard preview.coversApps(selectedApps.map(\.path)), runningSelectedApps.isEmpty else { return nil }
+        case .clean, .purge, .optimize:
+            break
+        }
+        return preview
+    }
+
+    /// Clean's preview, when it may go to Terminal for system caches.
+    var handoffPreview: MolePreview? {
+        guard operation == .clean, case .review(let preview) = phase, preview.executionBlocker == nil,
+            gate.authorized[operation] != nil,
+            Date().timeIntervalSince(preview.takenAt) < Self.previewValidity
+        else { return nil }
         return preview
     }
 
@@ -317,15 +392,65 @@ final class CleanUpModel {
         return Date().timeIntervalSince(preview.takenAt) >= Self.previewValidity
     }
 
-    /// Why the Review step cannot run or hand off, for its footer. Nil when it can.
+    /// Why the Review step cannot run, for its footer. Nil when it can.
     var reviewBlocker: String? {
         guard case .review(let preview) = phase else { return nil }
         if let problem = whitelistProblem { return problem }
         if let blocker = preview.executionBlocker { return blocker }
-        if operation == .uninstall, !preview.coversApps(selectedApps.map(\.path)) {
-            return "Mole's plan doesn't list the apps you chose, so Disker won't hand it to Terminal."
+        switch operation {
+        case .installer:
+            if installerSelection.isEmpty { return "Select the installers to move to the Trash." }
+        case .uninstall:
+            if !preview.coversApps(selectedApps.map(\.path)) {
+                return "Mole's plan doesn't list the apps you chose, so Disker won't remove anything."
+            }
+            if let running = runningSelectedApps.first {
+                return runningSelectedApps.count == 1
+                    ? "Quit \(running) before uninstalling it."
+                    : "Quit \(runningSelectedApps.formatted(.list(type: .and))) before uninstalling them."
+            }
+        case .clean, .purge, .optimize:
+            break
         }
         return nil
+    }
+
+    /// Uninstall: reads which chosen apps are open. Called when the Review opens and again
+    /// immediately before a run.
+    func refreshRunningApps() {
+        let open = Set(NSWorkspace.shared.runningApplications.compactMap {
+            $0.bundleURL.map { RemovalGuard.canonicalPath($0.path) }
+        })
+        let names = selectedApps.filter { open.contains(RemovalGuard.canonicalPath($0.path)) }.map(\.name)
+        if names != runningSelectedApps { runningSelectedApps = names }
+    }
+
+    /// Asks the chosen apps that are open to quit, the way the Dock's Quit does: each can
+    /// still ask to save, or decline.
+    func quitRunningSelectedApps() {
+        let paths = Set(selectedApps.map { RemovalGuard.canonicalPath($0.path) })
+        for app in NSWorkspace.shared.runningApplications {
+            guard let url = app.bundleURL, paths.contains(RemovalGuard.canonicalPath(url.path)) else { continue }
+            app.terminate()
+        }
+        Task { [weak self] in
+            for _ in 0..<10 {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard let self else { return }
+                self.refreshRunningApps()
+                if self.runningSelectedApps.isEmpty { return }
+            }
+        }
+    }
+
+    /// Raises the confirmation, but only when the Review can run now.
+    func requestRun() {
+        if operation == .uninstall { refreshRunningApps() }
+        guard runnablePreview != nil, reviewBlocker == nil else {
+            if let reason = reviewBlocker { lastError = reason }
+            return
+        }
+        confirmingRun = true
     }
 
     /// Checks the preview against the files as they are now. On a mismatch the preview is
@@ -359,11 +484,25 @@ final class CleanUpModel {
     /// successful, recent preview of the same operation, options and settings files.
     func run() {
         let operation = operation
-        guard runnablePreview != nil, let arguments = configuration(for: operation).runArguments()
-        else { return }
-        guard case .review(let preview) = phases[operation] else { return }
-        guard authorize(operation, handoff: false) != nil else { return }
+        if operation == .uninstall { refreshRunningApps() }
+        guard let preview = runnablePreview, reviewBlocker == nil else { return }
+        switch operation {
+        case .clean, .purge:
+            guard let arguments = configuration(for: operation).runArguments() else { return }
+            guard authorize(operation, handoff: false) != nil else { return }
+            phases[operation] = .running(RunProgress(preview: preview, started: Date()))
+            startMole(operation, arguments: arguments)
+        case .optimize:
+            runOptimize(preview)
+        case .installer, .uninstall:
+            runRemoval(operation, preview: preview)
+        }
+    }
 
+    /// Runs Mole for a phase already marked running.
+    private func startMole(_ operation: MoleOperation, arguments: [String]) {
+        guard case .running(let progress) = phases[operation] else { return }
+        let started = progress.started
         let process: MoleProcess
         switch client.process(arguments: arguments) {
         case .success(let made): process = made
@@ -376,8 +515,6 @@ final class CleanUpModel {
 
         let log = MoleActivityLog.current()
         logOffset = log.endOffset()
-        let started = Date()
-        phases[operation] = .running(RunProgress(preview: preview, started: started))
 
         // Mole's log is the progress source; its terminal output only names the section.
         let poller = Task { [weak self] in
@@ -410,6 +547,219 @@ final class CleanUpModel {
         }
     }
 
+    // MARK: - Optimize
+
+    /// Optimize: first the administrator steps Mole's preview announced, through macOS's
+    /// password prompt; then Mole itself, which skips those steps without a terminal.
+    private func runOptimize(_ preview: MolePreview) {
+        let operation = MoleOperation.optimize
+        guard let arguments = configuration(for: operation).runArguments() else { return }
+        let steps = OptimizeAdminSteps.steps(in: preview.categories)
+        guard authorize(operation, handoff: false) != nil else { return }
+        var progress = RunProgress(preview: preview, started: Date())
+        progress.isWaitingForAdmin = !steps.isEmpty
+        phases[operation] = .running(progress)
+        guard !steps.isEmpty else {
+            startMole(operation, arguments: arguments)
+            return
+        }
+        Task { [weak self] in
+            let titles = steps.map { $0.title.lowercased() }.formatted(.list(type: .and))
+            let result = await AdminScript.run(
+                steps, prompt: "Disker needs an administrator to \(titles) for Optimize.")
+            guard let self else { return }
+            let results = Self.adminResults(for: steps, result)
+            self.updateRunning(operation) {
+                $0.isWaitingForAdmin = false
+                $0.adminResults = results
+            }
+            guard case .running(let progress) = self.phases[operation] else { return }
+            if progress.isStopping {
+                self.finishRun(operation, output: nil, launchError: nil, started: progress.started, stoppedBeforeMole: true)
+                return
+            }
+            self.startMole(operation, arguments: arguments)
+        }
+    }
+
+    private static func adminResults(for steps: [AdminStep], _ result: AdminScript.RunResult) -> [AdminStepResult] {
+        steps.enumerated().map { index, step in
+            let status: AdminStepResult.Status
+            switch result {
+            case .finished(let results):
+                switch results.indices.contains(index) ? results[index] : nil {
+                case true?: status = .done
+                case false?: status = .failed
+                case nil: status = .skipped("It didn't run.")
+                }
+            case .cancelled:
+                status = .skipped("The password prompt was cancelled.")
+            case .failed(let message):
+                status = .skipped(message)
+            }
+            return AdminStepResult(id: step.id, title: step.title, status: status)
+        }
+    }
+
+    // MARK: - Moving to the Trash
+
+    /// Installers and Uninstall: moves exactly the reviewed paths to the Trash, then asks
+    /// macOS for an administrator for any that need one, then (Uninstall) asks Homebrew to
+    /// forget casks whose app went.
+    private func runRemoval(_ operation: MoleOperation, preview: MolePreview) {
+        let targets: [RemovalTarget]
+        do {
+            if operation == .installer {
+                targets = try RemovalPlanner.installerTargets(preview: preview, selected: installerSelection)
+            } else {
+                targets = try RemovalPlanner.uninstallTargets(
+                    preview: preview, appPaths: selectedApps.map(\.path),
+                    ownBundlePath: Bundle.main.bundlePath)
+            }
+        } catch {
+            lastError = error.explanation
+            return
+        }
+        guard authorize(operation, handoff: false) != nil else { return }
+
+        let started = Date()
+        var progress = RunProgress(preview: preview, started: started)
+        progress.expectedBytes = targets.reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }
+        progress.expectedCount = targets.count
+        phases[operation] = .running(progress)
+        let stop = StopFlag()
+        removalStop = stop
+        let apps = operation == .uninstall ? selectedApps : []
+        let identities = preview.identities
+
+        Task { [weak self] in
+            if operation == .uninstall { await Self.unloadUserLaunchAgents(targets) }
+            let report: @Sendable (RemovalTarget, Bool) -> Void = { target, moved in
+                Task { @MainActor in self?.absorbRemoval(target, moved: moved, for: operation) }
+            }
+            var outcome = await Task.detached(priority: .userInitiated) {
+                RemovalExecutor.trash.run(
+                    targets, identities: identities, isCancelled: { stop.isSet }, onProgress: report)
+            }.value
+            guard let self else { return }
+
+            var adminResults: [AdminStepResult] = []
+            if !outcome.needsAdmin.isEmpty {
+                if stop.isSet {
+                    outcome.notReached += outcome.needsAdmin
+                } else {
+                    adminResults = await self.moveAsAdministrator(&outcome, identities: identities, for: operation)
+                }
+                outcome.needsAdmin = []
+            }
+
+            var homebrew: [HomebrewResult] = []
+            let movedPaths = Set(outcome.moved.map { RemovalGuard.canonicalPath($0.path) })
+            for app in apps where app.isHomebrew && movedPaths.contains(RemovalGuard.canonicalPath(app.path)) {
+                self.updateRunning(operation) { $0.currentStep = "Updating Homebrew's list for \(app.name)" }
+                let problem = await HomebrewCask.forget(token: app.uninstallName)
+                homebrew.append(HomebrewResult(name: app.name, token: app.uninstallName, problem: problem))
+            }
+            self.finishRemoval(operation, outcome: outcome, adminResults: adminResults, homebrew: homebrew, started: started)
+        }
+    }
+
+    /// The items only an administrator can move, through one macOS password prompt. Each is
+    /// checked again first: still the file the preview saw, and not below a folder the user
+    /// could swap while the prompt waits.
+    private func moveAsAdministrator(
+        _ outcome: inout RemovalOutcome, identities: [String: FileIdentity], for operation: MoleOperation
+    ) async -> [AdminStepResult] {
+        var allowed: [RemovalTarget] = []
+        for target in outcome.needsAdmin {
+            if let reason = RemovalGuard.adminRefusal(for: target.path) {
+                outcome.failed.append(.init(target: target, reason: reason))
+            } else if let before = identities[target.path], FileIdentity.capture(target.path) == before {
+                allowed.append(target)
+            } else {
+                outcome.failed.append(.init(target: target, reason: "It changed after the preview."))
+            }
+        }
+        guard !allowed.isEmpty else { return [] }
+        updateRunning(operation) { $0.isWaitingForAdmin = true }
+        let steps = AdminScript.trashSteps(
+            for: allowed, trash: NSHomeDirectory() + "/.Trash", userID: getuid())
+        let noun = allowed.count == 1 ? "1 item that belongs to the system" : "\(allowed.count) items that belong to the system"
+        let result = await AdminScript.run(steps, prompt: "Disker needs an administrator to move \(noun) to the Trash.")
+        updateRunning(operation) { $0.isWaitingForAdmin = false }
+        let results = Self.adminResults(for: steps, result)
+        for (target, step) in zip(allowed, results) {
+            switch step.status {
+            case .done:
+                outcome.moved.append(target)
+                absorbRemoval(target, moved: true, for: operation)
+            case .failed:
+                outcome.failed.append(.init(target: target, reason: "It couldn't be moved, even as an administrator."))
+            case .skipped(let reason):
+                outcome.failed.append(.init(target: target, reason: reason))
+            }
+        }
+        return results
+    }
+
+    /// A user launch agent is unloaded before its file moves, as Mole does, so the job isn't
+    /// left running from the Trash. Failures don't matter: most aren't loaded.
+    private nonisolated static func unloadUserLaunchAgents(_ targets: [RemovalTarget]) async {
+        let agents = NSHomeDirectory() + "/Library/LaunchAgents/"
+        for target in targets where target.path.hasPrefix(agents) && target.path.hasSuffix(".plist") && !target.needsAdmin {
+            let process = MoleProcess(
+                executable: "/bin/launchctl", arguments: ["bootout", "gui/\(getuid())", target.path],
+                environment: ["PATH": "/usr/bin:/bin"], workingDirectory: "/")
+            _ = try? await process.run()
+        }
+    }
+
+    private func absorbRemoval(_ target: RemovalTarget, moved: Bool, for operation: MoleOperation) {
+        updateRunning(operation) { progress in
+            if moved {
+                progress.tally.removedCount += 1
+                progress.tally.removedBytes &+= target.size ?? 0
+                progress.tally.lastPath = target.path
+            } else {
+                progress.tally.failedCount += 1
+            }
+            progress.currentStep = target.group
+        }
+    }
+
+    private func finishRemoval(
+        _ operation: MoleOperation, outcome: RemovalOutcome, adminResults: [AdminStepResult],
+        homebrew: [HomebrewResult], started: Date
+    ) {
+        removalStop = nil
+        gate.endRun()
+        guard case .running(let progress) = phases[operation] else { return }
+        var result = RunOutcome(
+            operation: operation, preview: progress.preview, tally: progress.tally, summary: nil,
+            started: started, finished: Date(), wasStopped: !outcome.notReached.isEmpty,
+            failure: nil, log: Self.removalLog(outcome, homebrew: homebrew))
+        result.removal = outcome
+        result.adminResults = adminResults
+        result.homebrew = homebrew
+        phases[operation] = .done(result)
+        if !outcome.moved.isEmpty {
+            diskChangedSinceScan = true
+            if operation == .uninstall { appsChangedByRun = true }
+        }
+        AccessibilityNotification.Announcement(
+            "Moved \(outcome.moved.count) items to the Trash."
+                + (outcome.failed.isEmpty ? "" : " \(outcome.failed.count) couldn't be moved.")
+        ).post()
+    }
+
+    private static func removalLog(_ outcome: RemovalOutcome, homebrew: [HomebrewResult]) -> String {
+        var lines = outcome.moved.map { "Moved to Trash  \($0.path)" }
+        lines += outcome.failed.map { "Not moved  \($0.target.path) — \($0.reason)" }
+        lines += outcome.notReached.map { "Not reached  \($0.path)" }
+        lines += homebrew.map { "Homebrew  \($0.token): \($0.problem ?? "forgotten")" }
+        return lines.joined(separator: "\n")
+    }
+
     private func drainLog(_ log: MoleActivityLog, for operation: MoleOperation) async {
         let offset = logOffset
         let (lines, next) = await Task.detached { log.read(from: offset) }.value
@@ -436,7 +786,8 @@ final class CleanUpModel {
     }
 
     private func finishRun(
-        _ operation: MoleOperation, output: MoleProcess.Output?, launchError: String?, started: Date
+        _ operation: MoleOperation, output: MoleProcess.Output?, launchError: String?, started: Date,
+        stoppedBeforeMole: Bool = false
     ) {
         runProcess = nil
         gate.endRun()
@@ -452,18 +803,20 @@ final class CleanUpModel {
             failure = .exited(status: status, message: MoleFailureText.tail(output.stderr.isEmpty ? text : ANSIStripper.plainText(output.stderr)))
         }
 
-        let neverStarted = output?.termination == .notStarted
-        let outcome = RunOutcome(
+        let neverStarted = output?.termination == .notStarted || stoppedBeforeMole
+        var outcome = RunOutcome(
             operation: operation, preview: progress.preview, tally: progress.tally,
-            summary: MoleOutputParser.summary(in: text), started: started, finished: Date(),
-            wasStopped: output?.wasStopped ?? false, failure: failure,
+            summary: operation == .optimize ? nil : MoleOutputParser.summary(in: text),
+            started: started, finished: Date(),
+            wasStopped: output?.wasStopped ?? stoppedBeforeMole, failure: failure,
             // The process's own output is complete; the live log can miss its last lines.
             log: text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? progress.log : text)
+        outcome.adminResults = progress.adminResults
         phases[operation] = .done(outcome)
 
         // Something may have been removed even if the run then failed or was stopped, and an
         // unknown figure is treated as "maybe".
-        let mayHaveChanged = !neverStarted
+        let mayHaveChanged = !neverStarted && operation != .optimize
             && (outcome.freedBytes.map { $0 > 0 } ?? true || outcome.tally.removedCount > 0 || failure == nil)
         if mayHaveChanged {
             diskChangedSinceScan = true
@@ -476,31 +829,37 @@ final class CleanUpModel {
             }
         }
         AccessibilityNotification.Announcement(
-            outcome.wasStopped
-                ? "Stopped. \(outcome.freedText) freed."
-                : failure == nil
-                    ? "Finished. \(outcome.freedText) freed."
-                    : "Mole stopped with an error."
+            operation == .optimize
+                ? (failure == nil ? "Optimize finished." : "Mole stopped with an error.")
+                : outcome.wasStopped
+                    ? "Stopped. \(outcome.freedText) freed."
+                    : failure == nil
+                        ? "Finished. \(outcome.freedText) freed."
+                        : "Mole stopped with an error."
         ).post()
         Task { await loadHistory() }
     }
 
-    /// Stops the real run, whichever tool is showing.
+    /// Stops the real run, whichever tool is showing. A move to the Trash stops after the
+    /// item in hand; Optimize waiting on the password prompt stops before Mole starts.
     func stopRun() {
         guard let running = gate.runningOperation else { return }
         updateRunning(running) { $0.isStopping = true }
         runProcess?.stop()
+        removalStop?.set()
     }
 
     /// Stops a run in progress, for when the app quits.
     func terminateForQuit() {
         runProcess?.stop()
+        removalStop?.set()
         stopPreview()
     }
 
-    // MARK: - Terminal handoff
+    // MARK: - Clean in Terminal
 
-    /// Raises the handoff confirmation, but only for a preview that could be handed off now.
+    /// Raises the confirmation for Clean's optional Terminal run, the one way to include
+    /// system caches: Mole asks for the administrator password there itself.
     func requestHandoff() {
         guard handoffPreview != nil else {
             if let reason = reviewBlocker { lastError = reason }
@@ -509,10 +868,10 @@ final class CleanUpModel {
         confirmingHandoff = true
     }
 
-    /// Opens the real run in Terminal, where Mole asks its own questions.
+    /// Opens Clean in Terminal, where Mole asks for the administrator password itself.
     func handOffToTerminal() {
         let operation = operation
-        guard let preview = handoffPreview else { return }
+        guard operation == .clean, let preview = handoffPreview else { return }
         guard let binary = client.locateBinary() else {
             isInstalled = false
             return
@@ -522,11 +881,10 @@ final class CleanUpModel {
         let command = configuration.commandLine(
             binary: binary, arguments: configuration.terminalArguments())
         let script = MoleHandoff.script(
-            operation: operation, command: command, authorization: authorization,
-            takenAt: preview.takenAt)
+            command: command, authorization: authorization, takenAt: preview.takenAt)
         let url: URL
         do {
-            url = try MoleHandoff.write(script, operation: operation)
+            url = try MoleHandoff.write(script)
         } catch {
             lastError = "Couldn't prepare the Terminal command: \(error.localizedDescription)"
             return
@@ -547,10 +905,8 @@ final class CleanUpModel {
         // A Clean in Terminal can empty the Trash just like one run here, so the same
         // bookkeeping applies: Disker's undo entries may point at files that are gone,
         // and the cached figure describes a disk that is about to change.
-        if operation == .clean {
-            headline = nil
-            onTrashMayHaveBeenEmptied?()
-        }
+        headline = nil
+        onTrashMayHaveBeenEmptied?()
     }
 
     /// The command a handoff would run, for showing before it does.
@@ -729,6 +1085,24 @@ final class CleanUpModel {
         isInstalled = client.locateBinary() != nil
         guard isInstalled else { return }
         Task { [client] in version = await client.version() }
+    }
+}
+
+/// A stop request shared with the background task that moves files.
+final class StopFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    var isSet: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set() {
+        lock.lock()
+        value = true
+        lock.unlock()
     }
 }
 

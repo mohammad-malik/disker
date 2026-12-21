@@ -25,6 +25,10 @@ struct ReviewNode: Identifiable, Hashable {
     let path: String?
     let isProtected: Bool
     var children: [ReviewNode]?
+    /// Uninstall: which part of Mole's plan the row comes from.
+    var section: String? = nil
+    /// Uninstall: the app a section stands for, for its icon.
+    var appPath: String? = nil
 
     var canProtect: Bool { path != nil && !isProtected && kind != .section && kind != .info }
 }
@@ -55,7 +59,9 @@ struct CleanUpReview: View {
                     .cleanUpColumn()
                 }
             } else if preview.operation == .optimize {
-                OptimizeChecklist(categories: preview.categories) { summaryCard }
+                OptimizeChecklist(categories: preview.categories, adminTasks: adminTasks) { summaryCard }
+            } else if preview.operation == .installer {
+                InstallerChecklist(cleanUp: cleanUp, entries: preview.paths) { summaryCard }
             } else {
                 list
             }
@@ -63,9 +69,30 @@ struct CleanUpReview: View {
         // The actions float on glass over the list's end, with the scroll edge effect
         // between them and the rows passing underneath.
         .safeAreaBar(edge: .bottom) { footer }
+        .onAppear {
+            if preview.operation == .uninstall { cleanUp.refreshRunningApps() }
+        }
     }
 
     // MARK: - Summary
+
+    /// Optimize: the steps that need an administrator, and the Mole tasks they belong to.
+    private var adminSteps: [AdminStep] { OptimizeAdminSteps.steps(in: preview.categories) }
+    private var adminTasks: Set<String> { OptimizeAdminSteps.tasks(for: adminSteps) }
+
+    /// Installers: what is ticked, from what the preview listed.
+    private var selectedInstallers: [MolePathEntry] {
+        preview.paths.filter { cleanUp.installerSelection.contains($0.path) }
+    }
+
+    private var selectedInstallerBytes: UInt64 {
+        selectedInstallers.reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }
+    }
+
+    /// Uninstall: the rows that go, and the ones among them that need an administrator.
+    private var uninstallRemovals: [MolePathEntry] {
+        preview.paths.filter(MolePreview.isUninstallRemoval)
+    }
 
     /// Bytes Mole will now leave alone, by the same rule Mole applies (a parent of a
     /// protected path is kept whole).
@@ -93,14 +120,13 @@ struct CleanUpReview: View {
             let lowerBound = preview.summary?.isLowerBound == true ? "at least " : ""
             return "\(lowerBound)\(effectiveBytes.formattedBytes) can be removed"
         case .installer:
-            return "\(preview.paths.count) installers, \(preview.paths.reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }.formattedBytes)"
+            return "\(selectedInstallers.count) of \(preview.paths.count) installers selected"
         case .uninstall:
-            let removed = preview.paths.filter { $0.section.lowercased().contains("removed") }
-            let bytes = removed.reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }
-            return "Removes \(removed.count) items, \(bytes.formattedBytes)"
+            let bytes = uninstallRemovals.reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }
+            return "Removes \(uninstallRemovals.count) items, \(bytes.formattedBytes)"
         case .optimize:
-            let count = preview.categories.reduce(0) { $0 + $1.items.count }
-            return "\(count) checks in \(preview.categories.count) areas"
+            let changes = preview.categories.flatMap(\.items).filter { $0.kind == .cleanable }.count
+            return "\(changes) checks in \(preview.categories.count) areas"
         }
     }
 
@@ -108,6 +134,13 @@ struct CleanUpReview: View {
         var parts: [String] = []
         if preview.operation == .clean || preview.operation == .purge {
             parts.append("\(preview.itemCount) items")
+        }
+        if preview.operation == .installer {
+            parts.append("\(selectedInstallers.count) of \(preview.paths.count) selected")
+        }
+        if preview.operation == .uninstall {
+            let apps = Set(uninstallRemovals.compactMap(\.group)).count
+            parts.append(apps == 1 ? "1 app" : "\(apps) apps")
         }
         if protectedBytes > 0 { parts.append("\(protectedBytes.formattedBytes) now protected") }
         parts.append("Previewed \(preview.takenAt.formatted(date: .omitted, time: .shortened))")
@@ -122,12 +155,10 @@ struct CleanUpReview: View {
                 preview.summary?.isLowerBound == true ? "At least" : nil,
                 effectiveBytes.formattedBytes, "can be removed")
         case .installer:
-            return (nil, preview.paths.reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }.formattedBytes,
-                "in \(preview.paths.count) installers")
+            return (nil, selectedInstallerBytes.formattedBytes, "selected to move to the Trash")
         case .uninstall:
-            let removed = preview.paths.filter { $0.section.lowercased().contains("removed") }
-            let bytes = removed.reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }
-            return (nil, bytes.formattedBytes, "in \(removed.count) items would be removed")
+            let bytes = uninstallRemovals.reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }
+            return (nil, bytes.formattedBytes, "moves to the Trash")
         case .optimize:
             return nil
         }
@@ -136,10 +167,24 @@ struct CleanUpReview: View {
     /// Where the bytes are, one segment per category, in the chart's colours.
     private var segments: [SizeSegment] {
         switch preview.operation {
-        case .clean, .uninstall:
+        case .uninstall:
+            // One segment per app, sized by what goes with it.
+            let palette: [Color] = [
+                StorageCategory.applications.color, StorageCategory.developer.color,
+                StorageCategory.media.color, StorageCategory.documents.color,
+                StorageCategory.users.color, StorageCategory.system.color,
+            ]
+            let groups = Dictionary(grouping: uninstallRemovals, by: { $0.group ?? "Other" })
+            return groups
+                .map { ($0.key, $0.value.reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }) }
+                .sorted { $0.1 > $1.1 }
+                .enumerated()
+                .map { index, group in
+                    SizeSegment(id: group.0, title: group.0, bytes: group.1, color: palette[index % palette.count])
+                }
+        case .clean:
             var list = nodes
                 .filter { $0.kind == .section && $0.id != "section|not-removed" }
-                .filter { preview.operation != .uninstall || $0.title.lowercased().contains("removed") }
                 .map { node in
                     SizeSegment(
                         id: node.id, title: node.title, bytes: node.size ?? 0,
@@ -219,18 +264,55 @@ struct CleanUpReview: View {
                 }
 
                 let notes = noteViews
-                if cleanUp.whitelistProblem != nil || !preview.notes.isEmpty {
+                let toolNotes = self.toolNotes
+                if cleanUp.whitelistProblem != nil || !preview.notes.isEmpty || !toolNotes.isEmpty {
                     Divider()
                     VStack(alignment: .leading, spacing: 6) {
                         if let problem = cleanUp.whitelistProblem {
                             CleanUpNote(problem, symbol: "exclamationmark.triangle.fill", tint: .orange)
                         }
                         notes
+                        ForEach(toolNotes, id: \.text) { note in
+                            CleanUpNote(note.text, symbol: note.symbol, tint: note.tint)
+                        }
                     }
                 }
             }
         }
         .accessibilityElement(children: .contain)
+    }
+
+    /// What the user should know about how this tool finishes, in one line each.
+    private var toolNotes: [(text: String, symbol: String, tint: Color?)] {
+        switch preview.operation {
+        case .installer:
+            return [("Selected installers move to the Trash, so you can put them back.", "trash", nil)]
+        case .uninstall:
+            var notes: [(String, String, Color?)] = [
+                ("The apps and their files move to the Trash. Personal data Mole keeps stays where it is.", "trash", nil)
+            ]
+            let system = uninstallRemovals.filter { $0.section == MolePreview.UninstallSection.system }.count
+            if system > 0 {
+                notes.append((
+                    system == 1
+                        ? "1 file belongs to the system. macOS asks for an administrator password to move it."
+                        : "\(system) files belong to the system. macOS asks for an administrator password to move them.",
+                    "lock.shield", nil))
+            }
+            if cleanUp.selectedApps.contains(where: \.isHomebrew) {
+                notes.append(("Homebrew is told the app is gone, so it doesn't install it again.", "mug", nil))
+            }
+            return notes
+        case .optimize:
+            let steps = adminSteps
+            guard !steps.isEmpty else { return [] }
+            let list = steps.map { $0.title.lowercased() }.formatted(.list(type: .and))
+            return [(
+                "To \(list), macOS asks for an administrator password. Cancel it and the rest still runs.",
+                "lock.shield", nil)]
+        case .clean, .purge:
+            return []
+        }
     }
 
     private var noteViews: some View {
@@ -254,18 +336,12 @@ struct CleanUpReview: View {
             .help("This preview leaves out system caches, which need an administrator password. "
                 + "Mole includes them only if an administrator session is already active.")
         case .adminStepsSkipped:
-            CleanUpNote(
-                "Most of these need your administrator password, which Mole asks for in Terminal.",
-                symbol: "lock.shield")
+            EmptyView()
         case .emptiesTrash(let items):
             CleanUpNote(
                 items.map { "Empties the Trash (\($0) items). Protect the Trash row to keep it." }
                     ?? "Empties the Trash. Protect the Trash row to keep it.",
                 symbol: "trash", tint: .orange)
-        case .partialList(let shown, let total):
-            CleanUpNote(
-                "Mole listed \(shown) of \(total) installers here. Terminal shows them all.",
-                symbol: "list.bullet")
         }
     }
 
@@ -273,7 +349,7 @@ struct CleanUpReview: View {
         switch preview.operation {
         case .clean: return "Mole found no caches or logs worth removing right now."
         case .purge: return "Mole found no build folders in your project folders. Add folders in Mole Settings > Project Folders."
-        case .installer: return "Mole found no installers you've already used."
+        case .installer: return "No disk images, packages or installer archives were found in Downloads, Desktop, Documents or the other places Mole looks."
         case .uninstall: return "Mole found nothing to remove for these apps."
         case .optimize: return "Mole has nothing to optimize."
         }
@@ -282,7 +358,10 @@ struct CleanUpReview: View {
     // MARK: - Table
 
     private var nodes: [ReviewNode] {
-        ReviewNodeBuilder.nodes(for: preview, matcher: cleanUp.whitelistMatcher)
+        // Uninstall sections carry the app's icon, found by the name Mole's plan uses.
+        let appPaths = Dictionary(
+            cleanUp.selectedApps.map { ($0.name, $0.path) }, uniquingKeysWith: { first, _ in first })
+        return ReviewNodeBuilder.nodes(for: preview, matcher: cleanUp.whitelistMatcher, appPaths: appPaths)
     }
 
     private var listTitle: String {
@@ -290,7 +369,7 @@ struct CleanUpReview: View {
         case .clean: return "Categories"
         case .purge: return "Build folders"
         case .installer: return "Installers"
-        case .uninstall: return "What Mole would do"
+        case .uninstall: return "What happens to each app"
         case .optimize: return ""
         }
     }
@@ -339,7 +418,12 @@ struct CleanUpReview: View {
     private func row(_ node: ReviewNode) -> some View {
         let dimmed = node.kind == .counted || node.kind == .info
         HStack(spacing: 10) {
-            if node.kind == .section {
+            if node.kind == .section, let app = node.appPath {
+                Image(nsImage: AppIconCache.icon(for: app))
+                    .resizable()
+                    .frame(width: 26, height: 26)
+                    .accessibilityHidden(true)
+            } else if node.kind == .section {
                 CategoryBadge(look: CleanUpSectionStyle.look(for: node.title), size: 26)
             } else {
                 icon(for: node)
@@ -401,7 +485,11 @@ struct CleanUpReview: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 2)
                 .background(.orange.opacity(0.15), in: .capsule)
-        } else if !text.isEmpty, text != "Will be deleted" {
+        } else if text == "Needs password" {
+            Label(text, systemImage: "lock.shield")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else if !text.isEmpty, text != "Will be deleted", text != "Moves to Trash" {
             Text(text)
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -431,13 +519,20 @@ struct CleanUpReview: View {
         switch node.kind {
         case .section: return ""
         case .counted: return "Included above"
+        case .info where preview.operation == .uninstall:
+            return node.section == MolePreview.UninstallSection.reviewOnly ? "Left in place" : "Stays"
         case .info: return "Not removed"
         case .action: return "Mole runs this"
         case .item: return "Will be deleted"
         case .path:
             switch preview.operation {
             case .uninstall:
-                return node.subtitle == "Personal data kept" ? "Will be kept" : "Will move to Trash"
+                switch node.section {
+                case MolePreview.UninstallSection.kept: return "Stays"
+                case MolePreview.UninstallSection.reviewOnly: return "Left in place"
+                case MolePreview.UninstallSection.system: return "Needs password"
+                default: return "Moves to Trash"
+                }
             // Future tense: this is a preview, and nothing has gone yet.
             case .clean, .purge, .installer: return "Will be deleted"
             case .optimize: return ""
@@ -510,6 +605,13 @@ struct CleanUpReview: View {
             if preview.operation == .uninstall {
                 Button("Back to Apps") { cleanUp.reset() }
                     .buttonStyle(.glass)
+                if !cleanUp.runningSelectedApps.isEmpty {
+                    Button(cleanUp.runningSelectedApps.count == 1
+                        ? "Quit \(cleanUp.runningSelectedApps[0])" : "Quit Apps"
+                    ) { cleanUp.quitRunningSelectedApps() }
+                        .buttonStyle(.glass)
+                        .help("Asks the app to quit, the way the Dock does. It may ask you to save first.")
+                }
             }
             if preview.operation.honoursWhitelist {
                 let protectable = selectedProtectable
@@ -536,10 +638,12 @@ struct CleanUpReview: View {
 
     @ViewBuilder
     private var primaryAction: some View {
+        // No Return shortcut on any of these: the confirmation's own button answers Return
+        // too, and two presses of one key must never be enough to remove anything.
         switch preview.operation {
         case .clean, .purge:
             Button(role: .destructive) {
-                cleanUp.confirmingRun = true
+                cleanUp.requestRun()
             } label: {
                 Text(preview.operation == .clean
                     ? "Clean \(effectiveBytes.formattedBytes)…"
@@ -547,28 +651,31 @@ struct CleanUpReview: View {
                     .monospacedDigit()
             }
             .buttonStyle(.glassProminent)
-            // No Return shortcut: the confirmation's Delete Permanently answers Return too,
-            // and two presses of one key must never be enough to delete for good.
             // Purge with empty folders included can be all zero bytes and still real work.
             .disabled(cleanUp.runnablePreview == nil || !hasWorkLeft || cleanUp.whitelistMatcher == nil)
-        case .uninstall:
-            Button("Uninstall in Terminal…") { cleanUp.requestHandoff() }
-                .buttonStyle(.glassProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(cleanUp.handoffPreview == nil)
         case .installer:
-            Button("Show in Recommendations") { model.select(.recommendations) }
-                .buttonStyle(.glass)
-                .help("Disker's Recommendations can move installers to the Trash, so you can undo")
-            Button("Choose in Terminal…") { cleanUp.requestHandoff() }
-                .buttonStyle(.glassProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(cleanUp.handoffPreview == nil)
+            Button(role: .destructive) {
+                cleanUp.requestRun()
+            } label: {
+                Text("Move \(selectedInstallerBytes.formattedBytes) to Trash…")
+                    .monospacedDigit()
+            }
+            .buttonStyle(.glassProminent)
+            .disabled(cleanUp.runnablePreview == nil)
+        case .uninstall:
+            Button(role: .destructive) {
+                cleanUp.requestRun()
+            } label: {
+                Text(cleanUp.selectedApps.count == 1
+                    ? "Uninstall \(cleanUp.selectedApps[0].name)…"
+                    : "Uninstall \(cleanUp.selectedApps.count) Apps…")
+            }
+            .buttonStyle(.glassProminent)
+            .disabled(cleanUp.runnablePreview == nil)
         case .optimize:
-            Button("Optimize in Terminal…") { cleanUp.requestHandoff() }
+            Button("Optimize…") { cleanUp.requestRun() }
                 .buttonStyle(.glassProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(cleanUp.handoffPreview == nil)
+                .disabled(cleanUp.runnablePreview == nil)
         }
     }
 }
@@ -586,7 +693,9 @@ enum ReviewNodeBuilder {
             .reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }
     }
 
-    static func nodes(for preview: MolePreview, matcher: MoleWhitelist?) -> [ReviewNode] {
+    static func nodes(
+        for preview: MolePreview, matcher: MoleWhitelist?, appPaths: [String: String] = [:]
+    ) -> [ReviewNode] {
         func isProtected(_ path: String) -> Bool {
             matcher?.protects(path) ?? false
         }
@@ -607,28 +716,58 @@ enum ReviewNodeBuilder {
                 .sorted { ($0.size ?? 0) > ($1.size ?? 0) }
                 .map { pathNode($0, kind: .path, subtitle: nil) }
         case .installer:
-            return preview.paths.map { entry in
-                ReviewNode(
-                    id: entry.id, kind: .path, title: entry.path, subtitle: entry.section,
-                    size: entry.size, path: nil, isProtected: false, children: nil)
-            }
+            // Shown by `InstallerChecklist`, not the outline.
+            return []
         case .uninstall:
-            let sections = Dictionary(grouping: preview.paths, by: \.section)
-            return sections.keys.sorted { $0.contains("removed") && !$1.contains("removed") }.map { name in
-                ReviewNode(
-                    id: "section|" + name, kind: .section, title: name, subtitle: nil,
-                    size: sections[name]?.reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) },
-                    path: nil, isProtected: false,
-                    children: sections[name]?.map { entry in
-                        ReviewNode(
-                            id: entry.id, kind: .path, title: (entry.path as NSString).lastPathComponent,
-                            subtitle: name, size: entry.size, path: entry.path, isProtected: false,
-                            children: nil)
-                    })
-            }
+            return uninstallNodes(preview, appPaths: appPaths)
         case .optimize:
             return []
         }
+    }
+
+    /// One section per app with everything that goes with it, then what Mole keeps and what
+    /// it only lists.
+    private static func uninstallNodes(_ preview: MolePreview, appPaths: [String: String]) -> [ReviewNode] {
+        typealias Section = MolePreview.UninstallSection
+        func row(_ entry: MolePathEntry, kind: ReviewNode.Kind) -> ReviewNode {
+            ReviewNode(
+                id: entry.id, kind: kind, title: (entry.path as NSString).lastPathComponent,
+                subtitle: PathText.pretty((entry.path as NSString).deletingLastPathComponent),
+                size: entry.size, path: entry.path, isProtected: false, children: nil,
+                section: entry.section)
+        }
+        var appOrder: [String] = []
+        for entry in preview.paths where MolePreview.isUninstallRemoval(entry) {
+            let name = entry.group ?? "Other"
+            if !appOrder.contains(name) { appOrder.append(name) }
+        }
+        var nodes = appOrder.map { name in
+            let rows = preview.paths.filter {
+                ($0.group ?? "Other") == name
+                    && (MolePreview.isUninstallRemoval($0) || $0.section == Section.reviewOnly)
+            }
+            let removed = rows.filter(MolePreview.isUninstallRemoval)
+            let bytes = removed.reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }
+            let leftovers = removed.count - 1
+            return ReviewNode(
+                id: "app|" + name, kind: .section, title: name,
+                subtitle: leftovers > 0
+                    ? "App and \(leftovers) related \(leftovers == 1 ? "item" : "items")"
+                    : "App only",
+                size: bytes, path: nil, isProtected: false,
+                children: rows.map { row($0, kind: $0.section == Section.reviewOnly ? .info : .path) },
+                appPath: appPaths[name])
+        }
+        let kept = preview.paths.filter { $0.section == Section.kept }
+        if !kept.isEmpty {
+            nodes.append(
+                ReviewNode(
+                    id: "section|kept", kind: .section, title: Section.kept,
+                    subtitle: "Settings and documents stay, in case you reinstall", size: nil,
+                    path: nil, isProtected: false,
+                    children: kept.map { row($0, kind: .info) }))
+        }
+        return nodes
     }
 
     private static func cleanNodes(
@@ -730,9 +869,11 @@ enum ReviewNodeBuilder {
     }
 }
 
-/// Optimize's preview as a checklist: what Mole would change, and what needs attention.
+/// Optimize's preview as a checklist: what Mole would change, what needs attention, and
+/// which steps need an administrator password.
 private struct OptimizeChecklist<Header: View>: View {
     let categories: [MoleCategory]
+    let adminTasks: Set<String>
     @ViewBuilder var header: Header
 
     var body: some View {
@@ -741,7 +882,7 @@ private struct OptimizeChecklist<Header: View>: View {
                 .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 12, trailing: 0))
                 .listRowSeparator(.hidden)
             ForEach(categories) { category in
-                Section(category.name) {
+                Section {
                     ForEach(category.items) { item in
                         HStack(spacing: 10) {
                             Image(systemName: item.kind == .review ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
@@ -759,11 +900,125 @@ private struct OptimizeChecklist<Header: View>: View {
                         .accessibilityElement(children: .combine)
                         .accessibilityHint(item.kind == .review ? "Needs attention" : "")
                     }
+                } header: {
+                    HStack {
+                        Text(category.name)
+                        if adminTasks.contains(category.name) {
+                            Spacer()
+                            Label("Needs password", systemImage: "lock.shield")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .help("macOS asks for an administrator password for this step.")
+                        }
+                    }
                 }
             }
         }
         .listStyle(.inset)
         .scrollContentBackground(.hidden)
+        .scrollEdgeEffectStyle(.hard, for: .vertical)
+    }
+}
+
+/// Installers as a checklist: tick what goes to the Trash, see where each one is.
+private struct InstallerChecklist<Header: View>: View {
+    @Bindable var cleanUp: CleanUpModel
+    let entries: [MolePathEntry]
+    @ViewBuilder var header: Header
+
+    private var allSelected: Bool {
+        !entries.isEmpty && entries.allSatisfy { cleanUp.installerSelection.contains($0.path) }
+    }
+
+    var body: some View {
+        List {
+            header
+                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 12, trailing: 0))
+                .listRowSeparator(.hidden)
+            Section {
+                ForEach(entries) { entry in
+                    row(entry)
+                }
+            } header: {
+                HStack {
+                    Text("Installers")
+                    Spacer()
+                    Button(allSelected ? "Deselect All" : "Select All") {
+                        cleanUp.installerSelection = allSelected ? [] : Set(entries.map(\.path))
+                    }
+                    .buttonStyle(.link)
+                    .font(.callout)
+                }
+            } footer: {
+                Label(
+                    "Disk images and packages start selected. Zip archives don't, since one may be the only copy of something you kept.",
+                    systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 6)
+            }
+        }
+        .listStyle(.inset)
+        .scrollContentBackground(.hidden)
+        .scrollEdgeEffectStyle(.hard, for: .vertical)
+    }
+
+    private func binding(for path: String) -> Binding<Bool> {
+        Binding(
+            get: { cleanUp.installerSelection.contains(path) },
+            set: { isOn in
+                if isOn { cleanUp.installerSelection.insert(path) } else { cleanUp.installerSelection.remove(path) }
+            })
+    }
+
+    private func row(_ entry: MolePathEntry) -> some View {
+        let name = (entry.path as NSString).lastPathComponent
+        let folder = PathText.pretty((entry.path as NSString).deletingLastPathComponent)
+        return HStack(spacing: 10) {
+            Toggle(isOn: binding(for: entry.path)) {
+                HStack(spacing: 10) {
+                    Image(nsImage: AppIconCache.icon(for: entry.path))
+                        .resizable()
+                        .frame(width: 24, height: 24)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(name)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(folder)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+            }
+            .toggleStyle(.checkbox)
+            .accessibilityLabel("\(name), in \(folder), \(entry.size.map(\.formattedBytes) ?? "size unknown")")
+            Spacer(minLength: 8)
+            Text(entry.size.map(\.formattedBytes) ?? "—")
+                .monospacedDigit()
+                .frame(minWidth: 72, alignment: .trailing)
+            Button {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.path)])
+            } label: {
+                Image(systemName: "magnifyingglass")
+            }
+            .buttonStyle(.borderless)
+            .help("Show in Finder")
+            .accessibilityLabel("Show \(name) in Finder")
+        }
+        .padding(.vertical, 2)
+        .help(PathText.pretty(entry.path))
+        .contextMenu {
+            Button("Show in Finder") {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.path)])
+            }
+            Button("Copy Path") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(entry.path, forType: .string)
+            }
+        }
     }
 }
 
