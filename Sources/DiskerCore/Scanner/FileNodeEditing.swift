@@ -51,7 +51,10 @@ extension FileNode {
         if components.count == 1 {
             // Already present — a rescan beat us to it. Re-adding would double-count.
             guard !children.contains(where: { $0.name == name }) else { return self }
-            return resized(children: children + [node], by: node, adding: true)
+            var updated = children
+            updated.append(node)
+            updated.sort { $0.size > $1.size }
+            return resized(children: updated, by: node, adding: true)
         }
 
         guard let index = children.firstIndex(where: { $0.name == name }),
@@ -66,7 +69,56 @@ extension FileNode {
 
         var updated = children
         updated[index] = rebuilt
+        updated.sort { $0.size > $1.size }
         return resized(children: updated, by: node, adding: true)
+    }
+
+    /// Replaces the subtree at `components` with `replacement` (typically produced by a
+    /// targeted subtree rescan after a delete or undo), adjusting every ancestor's totals
+    /// and child ordering along the spine while sharing all untouched subtrees.
+    ///
+    /// Passing an empty `components` array returns `replacement` itself.
+    public func replacingDescendant(
+        at components: [String], with replacement: FileNode
+    ) -> FileNode? {
+        guard let name = components.first else { return replacement }
+        guard let index = children.firstIndex(where: { $0.name == name }) else { return nil }
+
+        let oldChild = children[index]
+        let newChild: FileNode
+        if components.count == 1 {
+            newChild = replacement
+        } else {
+            guard
+                let rebuilt = oldChild.replacingDescendant(
+                    at: Array(components.dropFirst()), with: replacement)
+            else { return nil }
+            newChild = rebuilt
+        }
+
+        var updated = children
+        updated[index] = newChild
+        updated.sort { $0.size > $1.size }
+
+        let newSize: UInt64
+        if newChild.size >= oldChild.size {
+            newSize = size &+ (newChild.size - oldChild.size)
+        } else {
+            let delta = oldChild.size - newChild.size
+            newSize = size > delta ? size - delta : 0
+        }
+
+        let newFileCount = max(0, fileCount - oldChild.fileCount + newChild.fileCount)
+
+        return FileNode(
+            name: self.name,
+            size: newSize,
+            kind: kind,
+            flags: flags,
+            children: updated,
+            fileCount: newFileCount,
+            accessTime: accessTime
+        )
     }
 
     /// A copy of this node carrying `children`, with its own totals moved by `delta`'s.

@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 
 @testable import DiskerCore
@@ -214,5 +215,125 @@ struct VolumeScannerTests {
 
         #expect(result.root.fileCount == 1)
         #expect(result.root.size >= 30_000)
+    }
+
+    @Test("Small single-link files fold directly without losing total size or count")
+    func smallFilesFoldInlineWithExactTotals() async throws {
+        let fixture = try Fixture()
+        for i in 0..<40 {
+            _ = try fixture.makeFile("small_\(i).txt", bytes: 1024)
+        }
+        _ = try fixture.makeFile("big.bin", bytes: 1_200_000)
+        _ = try fixture.makeFile("subdir/nested_small.txt", bytes: 2048)
+
+        let granular = try await VolumeScanner(options: granularOptions).scan(path: fixture.root.path)
+        let foldedOptions = ScanOptions(
+            smallFileThreshold: 1_000_000, maxChildrenPerDirectory: 256, stayOnDevice: false)
+        let folded = try await VolumeScanner(options: foldedOptions).scan(path: fixture.root.path)
+
+        #expect(folded.root.size == granular.root.size)
+        #expect(folded.root.fileCount == 42)
+        #expect(folded.root.children.contains { $0.name == "big.bin" })
+        #expect(folded.root.children.contains { $0.name == "subdir" && $0.isDirectory })
+        #expect(folded.root.children.contains { $0.kind == .aggregate && $0.fileCount == 40 })
+        #expect(!folded.root.children.contains { $0.name == "small_0.txt" })
+    }
+
+    @Test("Default exclusions normalize under /System/Volumes/Data")
+    func exclusionsNormalizeUnderDataVolume() {
+        let expanded = ScanOptions().normalizedExcludedPaths()
+        #expect(expanded.contains("/Volumes"))
+        #expect(expanded.contains("/System/Volumes/Data/Volumes"))
+        #expect(expanded.contains("/.Spotlight-V100"))
+        #expect(expanded.contains("/System/Volumes/Data/.Spotlight-V100"))
+        #expect(expanded.contains("/.fseventsd"))
+        #expect(expanded.contains("/System/Volumes/Data/.fseventsd"))
+        #expect(expanded.contains("/System/Volumes/Recovery"))
+        #expect(expanded.contains("/System/Volumes/Data/System/Volumes/Recovery"))
+        #expect(expanded.contains("/System/Volumes/Preboot"))
+    }
+
+    @Test("TCC-protected locations are skipped without opening when skipTCCProtectedLocations is enabled")
+    func tccLocationsSkippedWithoutOpening() async throws {
+        let fixture = try Fixture()
+        _ = try fixture.makeFile("Users/alice/Documents/secret.bin", bytes: 200_000)
+        _ = try fixture.makeFile("Users/alice/Desktop/notes.bin", bytes: 100_000)
+        _ = try fixture.makeFile("Users/alice/Library/Mail/mailbox.bin", bytes: 150_000)
+        _ = try fixture.makeFile("Users/alice/Projects/code.bin", bytes: 50_000)
+
+        var options = ScanOptions(smallFileThreshold: 0, maxChildrenPerDirectory: 1000, stayOnDevice: false)
+        options.skipTCCProtectedLocations = true
+        options.tccUsersPrefixes = [fixture.root.path + "/Users/"]
+
+        // Direct path checks cover both /Users and /System/Volumes/Data/Users forms.
+        let defaultOpts = ScanOptions(skipTCCProtectedLocations: true)
+        #expect(defaultOpts.isTCCProtected("/Users/alice/Documents"))
+        #expect(defaultOpts.isTCCProtected("/System/Volumes/Data/Users/alice/Desktop"))
+        #expect(defaultOpts.isTCCProtected("/System/Volumes/Data/Users/alice/Downloads"))
+        #expect(defaultOpts.isTCCProtected("/System/Volumes/Data/Users/alice/Library/Mail"))
+        #expect(defaultOpts.isTCCProtected("/Users/alice/Pictures/Photos Library.photoslibrary"))
+        #expect(!defaultOpts.isTCCProtected("/System/Volumes/Data/Users/alice/Projects"))
+
+        let result = try await VolumeScanner(options: options).scan(path: fixture.root.path)
+
+        // Documents, Desktop, and Library/Mail were skipped and counted as inaccessible;
+        // Projects was scanned normally.
+        #expect(result.inaccessibleCount == 3)
+        #expect(result.root.fileCount == 1)
+        #expect(result.root.size >= 50_000)
+        #expect(result.root.size < 100_000)
+    }
+
+    @Test("Cooperative cancellation stops a scan cleanly with CancellationError")
+    func cooperativeCancellationStopsScan() async throws {
+        let fixture = try Fixture()
+        for dir in 0..<25 {
+            for sub in 0..<10 {
+                _ = try fixture.makeFile("d\(dir)/s\(sub)/f.bin", bytes: 4096)
+            }
+        }
+
+        // Pre-cancelled task throws CancellationError immediately.
+        let preCancelled = Task {
+            try await VolumeScanner(options: granularOptions).scan(path: fixture.root.path)
+        }
+        preCancelled.cancel()
+        await #expect(throws: CancellationError.self) {
+            try await preCancelled.value
+        }
+
+        // In-flight cancellation during traversal throws CancellationError without hanging.
+        let inFlight = Task {
+            try await VolumeScanner(options: ScanOptions(workerCount: 4, stayOnDevice: false))
+                .scan(path: "/usr")
+        }
+        try await Task.sleep(for: .milliseconds(5))
+        inFlight.cancel()
+        do {
+            _ = try await inFlight.value
+            // If /usr finished in < 5ms on a very fast cache, that's also acceptable,
+            // though on macOS /usr normally takes much longer.
+        } catch is CancellationError {
+            // Expected cooperative cancellation path.
+        }
+    }
+
+    @Test("Progressive scan progress includes stable top-level entries")
+    func progressiveTopLevelEntriesReported() async throws {
+        let fixture = try Fixture()
+        _ = try fixture.makeFile("alpha/a.bin", bytes: 60_000)
+        _ = try fixture.makeFile("beta/b.bin", bytes: 40_000)
+
+        let snapshots = OSAllocatedUnfairLock(initialState: [ScanProgress]())
+        let result = try await VolumeScanner(options: granularOptions).scan(path: fixture.root.path) {
+            progress in
+            snapshots.withLock { $0.append(progress) }
+        }
+
+        let collected = snapshots.withLock { $0 }
+        #expect(result.root.fileCount == 2)
+        #expect(!collected.isEmpty)
+        let firstNames = collected.first?.topLevelEntries.map(\.name) ?? []
+        #expect(firstNames == ["alpha", "beta"])
     }
 }

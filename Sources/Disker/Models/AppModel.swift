@@ -1,6 +1,7 @@
 import AppKit
 import DiskerCore
 import Observation
+import os
 import RemoveMacAIKit
 import SwiftUI
 
@@ -14,6 +15,24 @@ final class AppModel {
         case loaded(ScanResult)
         case failed(String)
     }
+
+    /// Immutable partial snapshot streamed at ~5–10 Hz while a scan is running.
+    ///
+    /// Ordering is fixed when the scan root is read so wedges and sidebar rows fill in
+    /// smoothly without jumping. Destructive actions stay disabled while `isProvisional` is true.
+    struct ProvisionalSnapshot {
+        let root: FileNode
+        let filesScanned: Int
+        let bytesScanned: UInt64
+        let currentPath: String
+        let topLevelEntries: [TopLevelProgress]
+    }
+
+    private static let perfLog = Logger(subsystem: "dev.disker.Disker", category: "Performance")
+    private static let signposter = OSSignposter(logger: perfLog)
+    private static let processLaunchWallTime: TimeInterval = AppModel.readProcessStartTime()
+    private var loggedFirstFrame = false
+    private var loggedFirstProvisional = false
 
     enum Section: Hashable, Identifiable {
         case overview
@@ -177,12 +196,81 @@ final class AppModel {
         didSet {
             recommendationGroups = RecommendationGroup.group(recommendations)
             recommendationsPending = false
+            reclaimableSafely = recommendations.reduce(UInt64(0)) { total, item in
+                item.tier == .safe ? total &+ item.size : total
+            }
         }
     }
     /// True from the start of a scan until its recommendations have been worked out.
     private(set) var recommendationsPending = true
     /// Grouped once on assignment, so the view never re-derives it while scrolling.
     private(set) var recommendationGroups: [RecommendationGroup] = []
+    /// Cached sum of `.safe` recommendations, avoiding per-body filtering in SidebarView.
+    private(set) var reclaimableSafely: UInt64 = 0
+
+    /// Stored scanning flag so toolbar/chrome views only invalidate on start/finish rather
+    /// than on every progress tick.
+    private(set) var isScanning = false
+    /// Live provisional snapshot streamed during a scan; `nil` once loaded or idle.
+    private(set) var provisionalSnapshot: ProvisionalSnapshot?
+    /// True while the UI is displaying provisional (in-progress) scan results.
+    var isProvisional: Bool { isScanning && provisionalSnapshot != nil }
+    /// Destructive actions (Trash / Empty Trash) are disabled on provisional or unloaded data.
+    var canPerformDestructiveActions: Bool {
+        if case .loaded = scanState { return !isScanning }
+        return false
+    }
+    /// Subtitle text isolated from `ContentView.body` so progress ticks do not rebuild SplitShell.
+    private(set) var windowSubtitle: String = ""
+    /// Cached top-level directories from the active (or provisional) scan for sidebar display.
+    private(set) var topLevelLocations: [FileNode] = []
+
+    /// Cooperative cancellation flag and active scan task.
+    private(set) var scanCancellationRequested = false
+    private var activeScanTask: Task<ScanResult, Error>?
+    /// Retained across a re-scan so cancelling restores the previous finished tree cleanly.
+    private var previousLoadedResult: ScanResult?
+
+    /// Optional override for skipping TCC-protected folders when Full Disk Access is absent.
+    /// `nil` automatically skips TCC locations whenever `hasFullDiskAccess` is `false`.
+    var skipTCCProtectedLocationsOverride: Bool?
+
+    /// Cancels any active scan cooperatively; no new directories are opened and scan state
+    /// returns cleanly to the previous loaded result (or `.idle` on a first-launch scan).
+    func cancelScan() {
+        guard isScanning else { return }
+        scanCancellationRequested = true
+        activeScanTask?.cancel()
+    }
+
+    /// Records process-spawn → first frame timing once when the main window first appears.
+    func markFirstFrameIfNeeded() {
+        guard !loggedFirstFrame else { return }
+        loggedFirstFrame = true
+        let ms = Self.millisecondsSinceProcessLaunch()
+        Self.perfLog.info("Timing launch_to_first_frame_ms=\(ms)")
+    }
+
+    private static func readProcessStartTime() -> TimeInterval {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.size
+        if sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0) == 0 {
+            let tv = info.kp_proc.p_starttime
+            return TimeInterval(tv.tv_sec) + TimeInterval(tv.tv_usec) / 1_000_000.0
+        }
+        return Date().timeIntervalSince1970
+    }
+
+    private static func millisecondsSinceProcessLaunch() -> Int {
+        max(0, Int((Date().timeIntervalSince1970 - processLaunchWallTime) * 1000))
+    }
+
+    private static func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int {
+        let elapsed = ContinuousClock.now - start
+        return Int(elapsed.components.seconds) * 1000
+            + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
+    }
     /// Whether the grant is currently held. Starts optimistic so a launch showing a cached
     /// scan does not flash a warning before the real check has run.
     ///
@@ -255,15 +343,6 @@ final class AppModel {
         continuation?.resume()
     }
 
-    /// Asks the running scan to stop.
-    ///
-    /// A stub on this branch: the scanner's cooperative cancellation is implemented
-    /// separately, and replaces this body. It records the request so that work has
-    /// something to read.
-    func cancelScan() {
-        scanCancellationRequested = true
-    }
-    private(set) var scanCancellationRequested = false
     /// Surfaced inline rather than as a modal alert — a failed delete is information,
     /// not a decision the user has to stop and make.
     var lastError: String?
@@ -286,100 +365,269 @@ final class AppModel {
     /// Pending deletion awaiting confirmation, shown in a dialog before anything moves.
     var pendingDeletion: (path: String, name: String, size: UInt64, components: [String])?
     private var reconcileTask: Task<Void, Never>?
-    private var reconcileQueued = false
+    private var pendingReconcileParents: [[String]] = []
     /// Bumped whenever the window starts describing something else, so a background pass
     /// still in flight for the old thing knows to throw its result away.
     private var treeGeneration = 0
 
     func refreshVolumes() {
-        availableVolumes = VolumeCatalog.mountedVolumes()
-        if selectedVolume == nil || !availableVolumes.contains(where: { $0.id == selectedVolume?.id })
-        {
-            selectedVolume = VolumeCatalog.defaultVolume() ?? availableVolumes.first
+        // Single mount discovery per launch / refresh (S11).
+        let volumes = VolumeCatalog.mountedVolumes()
+        availableVolumes = volumes
+        if selectedVolume == nil || !volumes.contains(where: { $0.id == selectedVolume?.id }) {
+            selectedVolume = VolumeCatalog.defaultVolume(in: volumes)
         }
+        refreshVolume()
     }
 
-    /// Switches volumes, showing that disk's cached scan if there is one.
+    /// Switches volumes and runs a fresh scan with progressive streamed results.
     func select(_ volume: Volume) async {
         guard volume.id != selectedVolume?.id else { return }
+        cancelScan()
         treeGeneration += 1
         // The pass still draining belongs to the old disk, so its "updating…" note
         // does not describe this one.
         isReconciling = false
+        pendingReconcileParents = []
+        previousLoadedResult = nil
         selectedVolume = volume
         drillPath = []
+        provisionalSnapshot = nil
         segments = []
+        segmentsVersion += 1
+        segmentHitIndex = SunburstHitIndex(segments: [])
+        legendTotals = []
+        topLevelLocations = []
         selectedSegment = nil
         hoveredSegment = nil
         recommendations = []
         refreshVolume()
-        if await !loadCachedScan() {
-            await scan()
-        }
+        await scan()
     }
 
     var currentRoot: FileNode? { drillPath.last }
 
+    /// The root currently shown in the chart: the drilled folder when loaded, or the
+    /// streaming provisional root while a scan is in flight.
+    var displayedRoot: FileNode? { currentRoot ?? provisionalSnapshot?.root }
+
     var breadcrumb: [FileNode] { drillPath }
 
     var segments: [SunburstSegment] = []
+    /// Monotonically incremented whenever `segments` changes, so `SunburstBaseCanvas` skips
+    /// redrawing on pointer hover / selection changes.
+    private(set) var segmentsVersion = 0
+    /// Ring-bucketed O(log k) hit-test index built alongside `segments`.
+    private(set) var segmentHitIndex = SunburstHitIndex(segments: [])
 
-    /// Age of the displayed scan, when it came from cache rather than a fresh walk.
+    /// Retained for compatibility; fresh scans are always used on launch (S1).
     var cachedAt: Date?
 
     func refreshVolume() {
         volume = VolumeInfo.current(for: scanRoot)
     }
 
-    /// Shows the previous scan immediately if there is one.
-    ///
-    /// Returns whether anything was restored, so the caller can decide to scan instead of
-    /// making the user watch a spinner for numbers that have barely changed since yesterday.
+    /// Full-tree plist cache has been removed from the launch and post-scan paths (S1).
+    /// Always returns `false` so launches go straight into a fresh progressive scan.
     @discardableResult
     func loadCachedScan() async -> Bool {
-        guard let entry = ScanCache.shared.load(expecting: scanRoot) else { return false }
-        treeGeneration += 1
-        let result = entry.result
-        hasFullDiskAccess = FullDiskAccess.isGranted
-        scanState = .loaded(result)
-        drillPath = [result.root]
-        cachedAt = entry.scannedAt
-        rebuildSegments()
-        // Walks the whole tree; on a full volume that is hundreds of thousands of nodes.
-        // Running it inline blocked the main actor while the window was already visible.
-        recommendations = await Self.analyzeOffMain(result)
-        return true
+        false
+    }
+
+    func makeScanOptions() -> ScanOptions {
+        let skipTCC = skipTCCProtectedLocationsOverride ?? !hasFullDiskAccess
+        return ScanOptions(skipTCCProtectedLocations: skipTCC)
     }
 
     func scan() async {
+        // Cancel any in-flight scan before starting a new one.
+        if isScanning {
+            activeScanTask?.cancel()
+            activeScanTask = nil
+        }
+
+        if case .loaded(let existing) = scanState {
+            previousLoadedResult = existing
+        }
+
         treeGeneration += 1
+        let generation = treeGeneration
+        let targetRoot = scanRoot
+
+        fullDiskAccess = FullDiskAccess.status
+        hasFullDiskAccess = fullDiskAccess == .granted
+        let scanOptions = makeScanOptions()
+        let activeScanner = VolumeScanner(options: scanOptions)
+
+        scanCancellationRequested = false
+        isScanning = true
+        provisionalSnapshot = nil
         scanState = .scanning(nil)
+        updateWindowSubtitle()
         refreshVolume()
-        do {
-            let result = try await scanner.scan(path: scanRoot) { [weak self] progress in
-                Task { @MainActor in
-                    guard let self else { return }
-                    if case .scanning = self.scanState { self.scanState = .scanning(progress) }
-                }
+
+        let scanStarted = ContinuousClock.now
+        let onProgress: @Sendable (ScanProgress) -> Void = { [weak self] progress in
+            Task { @MainActor in
+                guard let self else { return }
+                guard generation == self.treeGeneration,
+                    !self.scanCancellationRequested,
+                    case .scanning = self.scanState
+                else { return }
+                self.applyProvisionalProgress(progress)
             }
+        }
+        let scanTask = Task<ScanResult, Error> {
+            try await activeScanner.scan(path: targetRoot, onProgress: onProgress)
+        }
+        activeScanTask = scanTask
+
+        do {
+            let result = try await scanTask.value
+            guard generation == treeGeneration, !scanCancellationRequested else {
+                finishCancelledScan(generation: generation)
+                return
+            }
+
+            let scanMs = Self.elapsedMilliseconds(since: scanStarted)
+            Self.perfLog.info(
+                "Timing scan_complete_ms=\(scanMs) files=\(result.root.fileCount) bytes=\(result.root.size) inaccessible=\(result.inaccessibleCount)"
+            )
+
+            activeScanTask = nil
+            previousLoadedResult = result
+            provisionalSnapshot = nil
+            isScanning = false
             scanState = .loaded(result)
             drillPath = [result.root]
             cachedAt = nil
+            topLevelLocations = result.root.children.filter(\.isDirectory)
             rebuildSegments()
-            // Walks the whole tree; on a full volume that is hundreds of thousands of nodes.
-        // Running it inline blocked the main actor while the window was already visible.
-        recommendations = await Self.analyzeOffMain(result)
-            ScanCache.shared.save(result)
+            updateWindowSubtitle()
 
-            // Only raise the access prompt when it would actually change the numbers:
-            // unreadable folders are the observable symptom, so a scan that hit none has
-            // nothing to complain about even if the grant is technically missing.
-            hasFullDiskAccess = FullDiskAccess.isGranted
-            if !hasFullDiskAccess, result.inaccessibleCount > 0 {
+            let analyzeStarted = ContinuousClock.now
+            let analyzed = await Self.analyzeOffMain(result)
+            guard generation == treeGeneration else { return }
+
+            let analyzeMs = Self.elapsedMilliseconds(since: analyzeStarted)
+            Self.perfLog.info(
+                "Timing scan_done_to_recommendations_ready_ms=\(analyzeMs) count=\(analyzed.count)"
+            )
+            recommendations = analyzed
+
+            // Only raise the access prompt when it would change the numbers, and never again
+            // once the user chose to scan without access: protected folders are skipped on
+            // purpose then, so their being unreadable is expected rather than news.
+            fullDiskAccess = FullDiskAccess.status
+            hasFullDiskAccess = fullDiskAccess == .granted
+            if !hasFullDiskAccess, result.inaccessibleCount > 0,
+                !UserDefaults.standard.bool(forKey: Self.scansWithoutAccessKey)
+            {
                 showingAccessSheet = true
             }
+        } catch is CancellationError {
+            finishCancelledScan(generation: generation)
         } catch {
+            guard generation == treeGeneration else { return }
+            activeScanTask = nil
+            provisionalSnapshot = nil
+            isScanning = false
             scanState = .failed(error.localizedDescription)
+            updateWindowSubtitle()
+        }
+    }
+
+    private func finishCancelledScan(generation: Int) {
+        guard generation == treeGeneration else { return }
+        activeScanTask = nil
+        provisionalSnapshot = nil
+        isScanning = false
+        scanCancellationRequested = false
+        if let previous = previousLoadedResult, previous.rootPath == scanRoot {
+            scanState = .loaded(previous)
+            drillPath = [previous.root]
+            topLevelLocations = previous.root.children.filter(\.isDirectory)
+            rebuildSegments()
+        } else {
+            scanState = .idle
+            drillPath = []
+            topLevelLocations = []
+            segments = []
+            segmentsVersion += 1
+            segmentHitIndex = SunburstHitIndex(segments: [])
+            legendTotals = []
+        }
+        updateWindowSubtitle()
+    }
+
+    private func applyProvisionalProgress(_ progress: ScanProgress) {
+        scanState = .scanning(progress)
+
+        let rootName = (scanRoot as NSString).lastPathComponent
+        let displayRootName = rootName.isEmpty ? scanRoot : rootName
+
+        // Keep top-level entries in their deterministic `order` so chart wedges and sidebar
+        // rows never swap positions mid-scan.
+        let ordered = progress.topLevelEntries.sorted { $0.order < $1.order }
+        let children: [FileNode] = ordered.compactMap { entry in
+            guard entry.bytes > 0 else { return nil }
+            return FileNode(
+                name: entry.name,
+                size: entry.bytes,
+                kind: entry.isDirectory ? .directory : .file,
+                fileCount: entry.files
+            )
+        }
+
+        let provisionalRoot = FileNode(
+            name: displayRootName,
+            size: progress.bytesScanned,
+            kind: .directory,
+            children: children,
+            fileCount: progress.filesScanned
+        )
+
+        provisionalSnapshot = ProvisionalSnapshot(
+            root: provisionalRoot,
+            filesScanned: progress.filesScanned,
+            bytesScanned: progress.bytesScanned,
+            currentPath: progress.currentPath,
+            topLevelEntries: ordered
+        )
+        topLevelLocations = children.filter(\.isDirectory)
+        segments = SunburstLayout.build(root: provisionalRoot, rootComponents: [])
+        segmentsVersion += 1
+        segmentHitIndex = SunburstHitIndex(segments: segments)
+        legendTotals = StorageCategory.totals(for: provisionalRoot, rootComponents: [])
+        updateWindowSubtitle()
+
+        if !loggedFirstProvisional && !children.isEmpty {
+            loggedFirstProvisional = true
+            let ms = Self.millisecondsSinceProcessLaunch()
+            Self.perfLog.info("Timing launch_to_first_provisional_ms=\(ms)")
+        }
+    }
+
+    private func updateWindowSubtitle() {
+        switch scanState {
+        case .loaded(let result):
+            if isReconciling {
+                windowSubtitle = "\(result.root.size.formattedBytes) · updating…"
+            } else {
+                windowSubtitle = "\(result.root.size.formattedBytes) analyzed"
+            }
+        case .scanning(let progress):
+            if let progress, progress.bytesScanned > 0 {
+                windowSubtitle = "Scanning · \(progress.bytesScanned.formattedBytes) found"
+            } else if let progress {
+                windowSubtitle = "Scanning · \(progress.filesScanned.formatted()) files"
+            } else {
+                windowSubtitle = "Scanning…"
+            }
+        case .failed:
+            windowSubtitle = "Scan failed"
+        case .idle:
+            windowSubtitle = ""
         }
     }
 
@@ -393,16 +641,13 @@ final class AppModel {
         }
     }
 
-    var reclaimableSafely: UInt64 {
-        recommendations.filter { $0.tier == .safe }.reduce(0) { $0 &+ $1.size }
-    }
-
     /// Carries out a suggestion, or asks first when it cannot be taken back.
     ///
     /// The two actions are not interchangeable. A move to the Trash is reversible, so it
     /// happens on the click and offers ⌘Z; emptying the Trash is permanent, so it stops for
     /// a confirmation the way a deletion from the chart does.
     func act(on recommendation: Recommendation) {
+        guard canPerformDestructiveActions else { return }
         switch recommendation.action {
         case .moveToTrash:
             trash(recommendation)
@@ -423,6 +668,7 @@ final class AppModel {
     /// there. A group is a dozen folders and several gigabytes in one gesture, which is worth
     /// a sentence naming what is about to happen even though it is just as reversible.
     func requestTrashing(of cluster: RecommendationCluster) {
+        guard canPerformDestructiveActions else { return }
         pendingClusterTrash = cluster
     }
 
@@ -432,7 +678,7 @@ final class AppModel {
     /// on the undo stack would mean fifteen ⌘Z presses to reverse what took a single click,
     /// and a half-undone group is a state nobody asked for.
     func confirmClusterTrash() {
-        guard let cluster = pendingClusterTrash else { return }
+        guard canPerformDestructiveActions, let cluster = pendingClusterTrash else { return }
         pendingClusterTrash = nil
 
         let (trashed, failures) = TrashService.moveToTrash(paths: cluster.items.map(\.path))
@@ -451,16 +697,18 @@ final class AppModel {
         let removed = cluster.items.filter { moved.contains($0.path) }
         recommendations.removeAll { item in removed.contains { $0.id == item.id } }
 
-        // Same as a single deletion: edit what we already know now, re-walk behind it. The
-        // pass runs once for the whole group rather than once per member.
+        // Same as a single deletion: edit what we already know now, then re-scan only the
+        // affected parent subtrees behind it (S9).
         var detached: [(node: FileNode, components: [String])] = []
+        var affectedParents: [[String]] = []
         for item in removed {
             guard let components = treeComponents(forAbsolute: item.path),
                 let node = removeFromTree(at: components)
             else { continue }
             detached.append((node, components))
+            affectedParents.append(Array(components.dropLast()))
         }
-        reconcile()
+        reconcile(parentSubtrees: affectedParents)
 
         undoManager.registerUndo(withTarget: self) { model in
             let restoreFailures = TrashService.restore(trashed)
@@ -476,7 +724,7 @@ final class AppModel {
             for entry in detached.sorted(by: { $0.components.count > $1.components.count }) {
                 model.insertIntoTree(entry.node, at: entry.components)
             }
-            model.reconcile()
+            model.reconcile(parentSubtrees: affectedParents)
         }
         undoManager.setActionName(
             removed.count == 1
@@ -493,13 +741,16 @@ final class AppModel {
     /// partly because those entries restore *from* the Trash, so this is the one operation
     /// that can invalidate every one of them at once.
     func confirmEmptyTrash() {
-        guard let recommendation = pendingTrashEmpty else { return }
+        guard canPerformDestructiveActions, let recommendation = pendingTrashEmpty else { return }
         pendingTrashEmpty = nil
 
         let (freed, failures) = TrashService.emptyTrash(at: recommendation.path)
         if freed > 0 {
             undoManager.removeAllActions()
         }
+
+        let trashComponents = treeComponents(forAbsolute: recommendation.path)
+        let trashParent = trashComponents.map { Array($0.dropLast()) }
 
         // A partial empty leaves files on disk, so neither the row nor the tree may be
         // dropped. The row is the only way to retry what is left, and removing the node would
@@ -513,19 +764,19 @@ final class AppModel {
                 : "Emptied \(freed.formattedBytes). "
                     + "\(failures.count == 1 ? "1 item" : "\(failures.count) items") could not "
                     + "be removed, so the Trash is still listed. \(first.localizedDescription)"
-            if freed > 0 { reconcile() }
+            if freed > 0 { reconcile(parentComponents: trashParent) }
             return
         }
 
         recommendations.removeAll { $0.id == recommendation.id }
 
         // The folder still exists, now empty. Dropping the node is the honest edit for the
-        // *sizes*, which is what the chart shows, and the background pass puts the empty
-        // folder back a moment later.
-        if let components = treeComponents(forAbsolute: recommendation.path) {
-            removeFromTree(at: components)
+        // *sizes*, which is what the chart shows, and the targeted subtree rescan puts the
+        // empty folder back a moment later.
+        if let trashComponents {
+            removeFromTree(at: trashComponents)
         }
-        reconcile()
+        reconcile(parentComponents: trashParent)
     }
 
     /// Moves a suggestion's target to the Trash and registers the inverse with the
@@ -542,11 +793,11 @@ final class AppModel {
         recommendations.removeAll { $0.id == recommendation.id }
 
         // Same treatment as a deletion from the chart: update what we already know now, and
-        // re-walk behind it. Without this the chart kept showing space that a suggestion had
-        // just reclaimed.
+        // re-scan only the affected parent subtree behind it.
         let components = treeComponents(forAbsolute: recommendation.path)
+        let parentComponents = components.map { Array($0.dropLast()) }
         let removed = components.flatMap { removeFromTree(at: $0) }
-        reconcile()
+        reconcile(parentComponents: parentComponents)
 
         undoManager.registerUndo(withTarget: self) { model in
             let restoreFailures = TrashService.restore(trashed)
@@ -560,7 +811,7 @@ final class AppModel {
                 if let removed, let components {
                     model.insertIntoTree(removed, at: components)
                 }
-                model.reconcile()
+                model.reconcile(parentComponents: parentComponents)
             }
         }
         undoManager.setActionName("Move \(recommendation.title) to Trash")
@@ -585,10 +836,15 @@ final class AppModel {
     func rebuildSegments() {
         guard let root = currentRoot else {
             segments = []
+            segmentsVersion += 1
+            segmentHitIndex = SunburstHitIndex(segments: [])
             legendTotals = []
             return
         }
-        segments = SunburstLayout.build(root: root, rootComponents: rootComponents)
+        let built = SunburstLayout.build(root: root, rootComponents: rootComponents)
+        segments = built
+        segmentsVersion += 1
+        segmentHitIndex = SunburstHitIndex(segments: built)
         legendTotals = StorageCategory.totals(for: root, rootComponents: rootComponents)
     }
 
@@ -712,6 +968,7 @@ final class AppModel {
     /// Deletion from the chart is confirmed rather than immediate: a wedge is a small target,
     /// clicks there are exploratory, and the sizes involved run to gigabytes.
     func requestDeletion(of segment: SunburstSegment) {
+        guard canPerformDestructiveActions else { return }
         pendingDeletion = (
             path: absolutePath(for: segment),
             name: segment.node.name,
@@ -724,7 +981,7 @@ final class AppModel {
 
     /// Performs the confirmed deletion, registering undo.
     func confirmDeletion() {
-        guard let pending = pendingDeletion else { return }
+        guard canPerformDestructiveActions, let pending = pendingDeletion else { return }
         pendingDeletion = nil
 
         let (trashed, failures) = TrashService.moveToTrash(paths: [pending.path])
@@ -734,12 +991,11 @@ final class AppModel {
         }
         guard !trashed.isEmpty else { return }
 
-        // The chart updates now, from what we already know: the item is gone and every
-        // folder above it is smaller by exactly its size. Re-walking the volume is the only
-        // way to learn what *else* changed, so it still happens — in the background, without
-        // a spinner over numbers that are already correct for this edit.
+        // The chart updates now from what we already know, then reconciles only the affected
+        // parent subtree behind it (S9) rather than re-walking the entire disk.
+        let parentComponents = Array(pending.components.dropLast())
         let removed = removeFromTree(at: pending.components)
-        reconcile()
+        reconcile(parentComponents: parentComponents)
 
         undoManager.registerUndo(withTarget: self) { model in
             let restoreFailures = TrashService.restore(trashed)
@@ -750,7 +1006,7 @@ final class AppModel {
             if let removed {
                 model.insertIntoTree(removed, at: pending.components)
             }
-            model.reconcile()
+            model.reconcile(parentComponents: parentComponents)
         }
         undoManager.setActionName("Move \(pending.name) to Trash")
     }
@@ -801,78 +1057,151 @@ final class AppModel {
     /// re-resolved by name or the breadcrumb keeps pointing at the pre-edit objects.
     private func adopt(root: FileNode, from previous: ScanResult) {
         let components = rootComponents
-        scanState = .loaded(
-            ScanResult(
-                root: root,
-                rootPath: previous.rootPath,
-                duration: previous.duration,
-                inaccessibleCount: previous.inaccessibleCount,
-                deduplicatedBytes: previous.deduplicatedBytes))
+        let updated = ScanResult(
+            root: root,
+            rootPath: previous.rootPath,
+            duration: previous.duration,
+            inaccessibleCount: previous.inaccessibleCount,
+            deduplicatedBytes: previous.deduplicatedBytes)
+        previousLoadedResult = updated
+        scanState = .loaded(updated)
         drillPath = [root] + (root.chain(to: components) ?? [])
+        topLevelLocations = root.children.filter(\.isDirectory)
         selectedSegment = nil
         hoveredSegment = nil
         rebuildSegments()
+        updateWindowSubtitle()
         refreshVolume()
     }
 
-    /// Re-walks the volume behind the current chart and swaps the result in when it lands.
-    ///
-    /// Deliberately does not touch `scanState` on the way in. Setting `.scanning` would
-    /// replace a chart that is already right about the edit with a progress spinner, which
-    /// is the delay this exists to avoid. A failure is swallowed for the same reason: the
-    /// locally edited tree is still closer to the truth than the pre-deletion one.
-    /// One pass at a time, with a second request remembered rather than started.
-    ///
-    /// Cancelling would not help: `VolumeScanner.scan` does its traversal inside a checked
-    /// continuation and never observes cancellation, so a cancelled task keeps walking the
-    /// volume regardless. Deleting several things in a row would then have a full walk
-    /// running for each, saturating the disk for minutes while the chart looked idle.
-    private func reconcile() {
-        guard reconcileTask == nil else {
-            reconcileQueued = true
-            return
+    /// Re-scans only the affected parent subtree(s) after a delete or undo (S9) and grafts
+    /// the fresh subtree back into the loaded tree without re-walking the entire disk.
+    private func reconcile(parentComponents: [String]? = nil) {
+        let targets: [[String]] = parentComponents.map { [$0] } ?? [[]]
+        reconcile(parentSubtrees: targets)
+    }
+
+    private func reconcile(parentSubtrees: [[String]]) {
+        for candidate in parentSubtrees {
+            enqueueReconcileParent(candidate)
         }
+        guard reconcileTask == nil else { return }
         isReconciling = true
+        updateWindowSubtitle()
         reconcileTask = Task { [weak self] in
             guard let self else { return }
-            await runReconcilePass()
-            reconcileTask = nil
-            if reconcileQueued {
-                reconcileQueued = false
-                reconcile()
-            } else {
-                isReconciling = false
+            while !pendingReconcileParents.isEmpty {
+                let batch = pendingReconcileParents
+                pendingReconcileParents = []
+                await runReconcilePass(parents: batch)
             }
+            reconcileTask = nil
+            isReconciling = false
+            updateWindowSubtitle()
         }
     }
 
-    private func runReconcilePass() async {
-        // What this pass is a re-walk *of*. A full scan takes seconds, and the window can
-        // move to another volume in that time — publishing then would file one disk's tree
-        // under another disk's name, with the picker and the free-space bar still naming the
-        // new one.
+    private func enqueueReconcileParent(_ candidate: [String]) {
+        // Already covered by an existing ancestor queued for rescan.
+        if pendingReconcileParents.contains(where: { candidate.starts(with: $0) }) {
+            return
+        }
+        // Drop any queued descendants now covered by this higher ancestor.
+        pendingReconcileParents.removeAll { $0.starts(with: candidate) }
+        pendingReconcileParents.append(candidate)
+    }
+
+    private func runReconcilePass(parents: [[String]]) async {
         let generation = treeGeneration
         let root = scanRoot
+        guard case .loaded(let initialLoaded) = scanState, initialLoaded.rootPath == root else {
+            return
+        }
 
-        guard let result = try? await scanner.scan(path: root, onProgress: { _ in }),
-            generation == treeGeneration, root == scanRoot
-        else { return }
+        let started = ContinuousClock.now
+        let subtreeScanner = VolumeScanner(options: makeScanOptions())
 
-        // Checked again after the analysis, which is another trip off the main actor. A
-        // deletion or an undo landing in that window would otherwise be undone here: stale
-        // recommendations reassigned, and a stale tree written to the cache.
-        let analyzed = await Self.analyzeOffMain(result)
+        // If a large cluster touched many disparate parents, collapse to their lowest common
+        // ancestor so we do one clean pass instead of dozens of tiny scans.
+        let targets: [[String]]
+        if parents.count > 8 {
+            targets = [Self.lowestCommonAncestor(of: parents)]
+        } else {
+            targets = parents
+        }
+
+        var updatedRoot = initialLoaded.root
+        var anySucceeded = false
+
+        for target in targets {
+            guard generation == treeGeneration, root == scanRoot else { return }
+
+            // Walk upward if the target parent itself was removed on disk.
+            var resolved = target
+            while !resolved.isEmpty
+                && !FileManager.default.fileExists(atPath: path(joining: resolved))
+            {
+                resolved.removeLast()
+            }
+
+            let targetPath = resolved.isEmpty ? root : path(joining: resolved)
+            guard let subtreeResult = try? await subtreeScanner.scan(path: targetPath, onProgress: { _ in }),
+                generation == treeGeneration, root == scanRoot
+            else { continue }
+
+            if resolved.isEmpty {
+                updatedRoot = subtreeResult.root
+                anySucceeded = true
+            } else if let grafted = updatedRoot.replacingDescendant(
+                at: resolved, with: subtreeResult.root)
+            {
+                updatedRoot = grafted
+                anySucceeded = true
+            }
+        }
+
+        guard anySucceeded, generation == treeGeneration, root == scanRoot else { return }
+
+        let reconciledResult = ScanResult(
+            root: updatedRoot,
+            rootPath: initialLoaded.rootPath,
+            duration: initialLoaded.duration,
+            inaccessibleCount: updatedRoot.inaccessibleCount,
+            deduplicatedBytes: initialLoaded.deduplicatedBytes
+        )
+
+        let analyzed = await Self.analyzeOffMain(reconciledResult)
         guard generation == treeGeneration, root == scanRoot else { return }
 
+        let ms = Self.elapsedMilliseconds(since: started)
+        Self.perfLog.info(
+            "Timing subtree_reconcile_ms=\(ms) targets=\(targets.count)"
+        )
+
         let components = rootComponents
-        scanState = .loaded(result)
-        drillPath = [result.root] + (result.root.chain(to: components) ?? [])
+        previousLoadedResult = reconciledResult
+        scanState = .loaded(reconciledResult)
+        drillPath = [updatedRoot] + (updatedRoot.chain(to: components) ?? [])
+        topLevelLocations = updatedRoot.children.filter(\.isDirectory)
         cachedAt = nil
         selectedSegment = nil
         hoveredSegment = nil
         rebuildSegments()
         recommendations = analyzed
-        ScanCache.shared.save(result)
+        updateWindowSubtitle()
         refreshVolume()
+    }
+
+    private static func lowestCommonAncestor(of paths: [[String]]) -> [String] {
+        guard var common = paths.first else { return [] }
+        for path in paths.dropFirst() {
+            var matched = 0
+            while matched < common.count && matched < path.count && common[matched] == path[matched] {
+                matched += 1
+            }
+            common = Array(common.prefix(matched))
+            if common.isEmpty { break }
+        }
+        return common
     }
 }

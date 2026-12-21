@@ -82,6 +82,17 @@ struct SafetyPolicyTests {
             policy.isExcluded("/opt/homebrew/share/google-cloud-sdk/lib/googlecloudsdk"))
         #expect(policy.isExcluded("/System/Library/Frameworks"))
     }
+
+    @Test("Recovery, Preboot, and system volumes are never recommended")
+    func excludesRecoveryAndSystemVolumes() {
+        #expect(policy.isExcluded("/System/Volumes/Recovery/ABC/arm64eBaseSystem.dmg"))
+        #expect(policy.isExcluded("/System/Volumes/Data/System/Volumes/Recovery/ABC/arm64eBaseSystem.dmg"))
+        #expect(policy.isExcluded("/Volumes/Recovery/ABC/arm64eBaseSystem.dmg"))
+        #expect(policy.isExcluded("/System/Volumes/Preboot/UUID/boot"))
+        #expect(policy.isExcluded("/Volumes/Preboot/UUID/boot"))
+        #expect(policy.isExcluded("/System/Volumes/VM/swapfile0"))
+        #expect(policy.isExcluded("/System/Volumes/Data/Volumes/Recovery/arm64eBaseSystem.dmg"))
+    }
 }
 
 @Suite("Recommendation safety integration")

@@ -47,6 +47,10 @@ struct SplitShell: NSViewControllerRepresentable {
     /// dependency has to be registered where that body can see it — reading the model only
     /// from inside the update means the column never moves.
     var inspectorVisible: Bool
+    /// Whether the active section supports an inspector column. When this flips (e.g.
+    /// switching between Storage Overview and Recommendations), the inspector hides/shows in
+    /// a single frame instead of running a split-view animation.
+    var sectionSupportsInspector: Bool = true
 
     /// The window is deliberately left opaque.
     ///
@@ -144,6 +148,7 @@ struct SplitShell: NSViewControllerRepresentable {
         // toolbar button. Left unnoticed, `showsInspector` would still read "open", so the
         // next click of that button would write `false` against a column that was already
         // shut — one dead click, and only the second one reopened it.
+        split.lastSectionSupportsInspector = sectionSupportsInspector
         split.onInspectorCollapseChange = { [weak model] collapsed in
             guard let model, model.sectionSupportsInspector else { return }
             model.showsInspector = !collapsed
@@ -154,14 +159,30 @@ struct SplitShell: NSViewControllerRepresentable {
     /// Opens and closes the inspector to follow the model.
     ///
     /// Guarded on the current state: assigning `isCollapsed` unconditionally re-runs the
-    /// animation on every unrelated update — every scan-progress tick, of which there are
-    /// hundreds a second — and the column visibly stutters.
+    /// animation on every unrelated update. Section changes flip immediately (single frame);
+    /// explicit user toggles animate smoothly unless Reduce Motion is enabled.
     func updateNSViewController(
         _ controller: InspectorAwareSplitViewController, context: Context
     ) {
         guard controller.splitViewItems.count == 4 else { return }
+        let sectionChanged =
+            controller.lastSectionSupportsInspector != nil
+            && controller.lastSectionSupportsInspector != sectionSupportsInspector
+        controller.lastSectionSupportsInspector = sectionSupportsInspector
+
         let inspector = controller.splitViewItems[2]
         guard inspector.isCollapsed == inspectorVisible else { return }
+
+        let shouldAnimate =
+            !sectionChanged && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+        if !shouldAnimate {
+            controller.isApplyingCollapse = true
+            inspector.isCollapsed = !inspectorVisible
+            controller.splitViewItems[3].isCollapsed = !inspectorVisible
+            controller.isApplyingCollapse = false
+            return
+        }
 
         // Silence the write-back for the duration of the animation.
         //
@@ -234,6 +255,10 @@ final class InspectorAwareSplitViewController: NSSplitViewController {
     /// Set while the binding is driving the collapse itself, so the resulting notifications
     /// are not reported back as if the user had dragged the divider.
     var isApplyingCollapse = false
+
+    /// Tracks whether the previous update's section supported an inspector so section
+    /// switches collapse/expand in a single frame without animating.
+    var lastSectionSupportsInspector: Bool?
 
     private var lastKnownCollapse: Bool?
 

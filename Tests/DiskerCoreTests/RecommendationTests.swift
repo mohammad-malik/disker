@@ -217,7 +217,10 @@ struct RecommendationTests {
                     "alex",
                     [
                         directory("Downloads", [file("huge.iso", 9_000_000_000, accessed: old)]),
-                        directory("proj", [directory(".build", [file("o", 1_000_000)])]),
+                        directory("proj", [
+                            file("Package.swift", 500),
+                            directory(".build", [file("o", 1_000_000)]),
+                        ]),
                     ])
             ])
 
@@ -225,6 +228,95 @@ struct RecommendationTests {
 
         // The small safe item outranks the far larger risky one: acting on it needs no thought.
         #expect(found.first?.tier == .safe)
+    }
+
+    @Test("Generic names require project markers before being suggested")
+    func genericNamesRequireProjectMarkers() {
+        let tree = directory(
+            "Users",
+            [
+                directory("alex", [
+                    // Unmarked folders that happen to share generic build-directory names.
+                    directory("receipts", [directory("target", [file("scan.pdf", 80_000_000)])]),
+                    directory("podcasts", [directory("Pods", [file("ep1.mp3", 90_000_000)])]),
+                    directory("misc", [directory("venv", [file("notes.bin", 60_000_000)])]),
+                    directory("notes", [directory(".build", [file("draft.bin", 50_000_000)])]),
+                    // Real projects with markers beside them.
+                    directory("rust-app", [
+                        file("Cargo.toml", 400),
+                        directory("target", [file("app.rlib", 400_000_000)]),
+                    ]),
+                    directory("ios-app", [
+                        file("Podfile", 300),
+                        directory("Pods", [file("sdk.a", 300_000_000)]),
+                    ]),
+                    directory("py-app", [
+                        file("pyproject.toml", 300),
+                        directory("venv", [file("lib.so", 200_000_000)]),
+                    ]),
+                    directory("swift-app", [
+                        file("Package.swift", 300),
+                        directory(".build", [file("app.o", 150_000_000)]),
+                    ]),
+                ])
+            ])
+
+        let found = RecommendationEngine.analyze(result: result(root: directory("root", [tree])))
+        let paths = Set(found.map(\.path))
+
+        #expect(!paths.contains { $0.contains("/receipts/target") })
+        #expect(!paths.contains { $0.contains("/podcasts/Pods") })
+        #expect(!paths.contains { $0.contains("/misc/venv") })
+        #expect(!paths.contains { $0.contains("/notes/.build") })
+
+        #expect(found.first { $0.path.hasSuffix("/rust-app/target") }?.tier == .safe)
+        #expect(found.first { $0.path.hasSuffix("/ios-app/Pods") }?.tier == .safe)
+        #expect(found.first { $0.path.hasSuffix("/swift-app/.build") }?.tier == .safe)
+        // Virtual environments are demoted to Review first rather than Safe to remove.
+        #expect(found.first { $0.path.hasSuffix("/py-app/venv") }?.tier == .review)
+    }
+
+    @Test("Tiny cache directories below the size floor are filtered out as noise")
+    func tinyCachesAreFilteredOut() {
+        let tree = directory(
+            "Users",
+            [
+                directory("alex", [
+                    directory("app", [
+                        directory("__pycache__", [file("mod.pyc", 8_192)]),
+                        directory("node_modules", [file("tiny.js", 50_000)]),
+                    ])
+                ])
+            ])
+
+        let found = RecommendationEngine.analyze(result: result(root: directory("root", [tree])))
+        #expect(found.isEmpty)
+    }
+
+    @Test("displayPath normalizes /System/Volumes/Data before abbreviating home to ~")
+    func displayPathNormalizesDataVolumePrefix() {
+        let home = "/Users/alex"
+        #expect(
+            Recommendation.makeDisplayPath(
+                for: "/System/Volumes/Data/Users/alex/Documents/myapp/node_modules",
+                home: home
+            ) == "~/Documents/myapp")
+        #expect(
+            Recommendation.makeDisplayPath(
+                for: "/System/Volumes/Data/Users/alex/.Trash",
+                home: home
+            ) == "~")
+        #expect(
+            Recommendation.makeDisplayPath(
+                for: "/System/Volumes/Data/Applications/Foo/node_modules",
+                home: home
+            ) == "/Applications/Foo")
+        // Another user whose name shares a prefix must not be abbreviated to ~2.
+        #expect(
+            Recommendation.makeDisplayPath(
+                for: "/System/Volumes/Data/Users/alex2/proj/node_modules",
+                home: home
+            ) == "/Users/alex2/proj")
     }
 }
 
@@ -440,9 +532,17 @@ struct RecommendationGroupingTests {
     func spellingsShareAFamily() {
         // `.venv` and `venv` are the same thing, and separating them would make two groups of
         // one out of a group of four.
-        var tree = projects(".venv", count: 2, size: 50_000_000)
+        var tree = (0..<2).map { index in
+            directory("project\(index)", [
+                file("pyproject.toml", 200),
+                directory(".venv", [file("payload", 50_000_000)]),
+            ])
+        }
         tree += (0..<2).map { index in
-            directory("other\(index)", [directory("venv", [file("payload", 50_000_000)])])
+            directory("other\(index)", [
+                file("requirements.txt", 200),
+                directory("venv", [file("payload", 50_000_000)]),
+            ])
         }
         let found = clusters(analyze(tree))
 
@@ -452,8 +552,13 @@ struct RecommendationGroupingTests {
 
     @Test("Different kinds do not get mixed together")
     func kindsStaySeparate() {
-        let tree = projects("node_modules", count: 3, size: 100_000_000)
-            + projects(".venv", count: 3, size: 40_000_000)
+        let venvProjects = (0..<3).map { index in
+            directory("py\(index)", [
+                file("pyproject.toml", 200),
+                directory(".venv", [file("payload", 40_000_000)]),
+            ])
+        }
+        let tree = projects("node_modules", count: 3, size: 100_000_000) + venvProjects
         let found = clusters(analyze(tree)).sorted { $0.totalSize > $1.totalSize }
 
         #expect(found.count == 2)
@@ -535,15 +640,15 @@ struct RecommendationGroupingTests {
         #expect(members.map(\.size) == [400_000_000, 300_000_000, 200_000_000, 100_000_000])
     }
 
-    @Test("A group's id survives a fresh analysis pass")
+    @Test("Group and item ids survive a fresh analysis pass")
     func idIsStableAcrossPasses() {
-        // The expanded-group state is keyed on it, and every suggestion gets a fresh UUID each
-        // time the tree is analysed.
+        // Stable deterministic IDs keep SwiftUI rows and expanded-group state from tearing
+        // down and recreating on every re-analysis pass.
         let tree = projects("node_modules", count: 3, size: 100_000_000)
         let first = clusters(analyze(tree)).first
         let second = clusters(analyze(tree)).first
 
         #expect(first?.id == second?.id)
-        #expect(first?.items.first?.id != second?.items.first?.id)
+        #expect(first?.items.first?.id == second?.items.first?.id)
     }
 }

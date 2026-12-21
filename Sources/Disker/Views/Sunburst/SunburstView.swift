@@ -29,19 +29,28 @@ struct SunburstView: View {
             let ringWidth = (outerRadius - innerRadius) / CGFloat(SunburstLayout.Options().maxRings)
 
             ZStack {
-                // One Canvas for every wedge. A view per wedge would mean thousands of
-                // SwiftUI nodes and a diff on each hover; Canvas draws them in a single pass.
-                Canvas { context, _ in
-                    for segment in model.segments {
-                        let isActive =
-                            segment.id == model.hoveredSegment?.id
-                            || segment.id == model.selectedSegment?.id
-                        drawSegment(
-                            segment, in: &context, center: center,
-                            innerRadius: innerRadius, ringWidth: ringWidth,
-                            highlighted: isActive)
-                    }
-                }
+                // Static base layer: depends only on `segments` / `segmentsVersion` and
+                // geometry, NEVER on hover or selection. Hovering across wedges no longer
+                // repaints hundreds of gradients on every pointer event.
+                SunburstBaseCanvas(
+                    segments: model.segments,
+                    version: model.segmentsVersion,
+                    center: center,
+                    innerRadius: innerRadius,
+                    ringWidth: ringWidth,
+                    hubOverlap: hubOverlap
+                )
+                .equatable()
+
+                // Lightweight highlight overlay: redraws at most the 1–2 hovered/selected
+                // wedges on top of the static base canvas.
+                SunburstHighlightOverlay(
+                    model: model,
+                    center: center,
+                    innerRadius: innerRadius,
+                    ringWidth: ringWidth,
+                    hubOverlap: hubOverlap
+                )
                 // All pointer handling goes through AppKit. SwiftUI's tap gestures delay a
                 // single click until the double-click interval elapses, which made every
                 // selection feel sluggish; clickCount on mouse-down has no such wait.
@@ -52,7 +61,8 @@ struct SunburstView: View {
                                 at: location, center: center,
                                 innerRadius: innerRadius, ringWidth: ringWidth)
                             if count >= 2 {
-                                guard let hit, hit.node.isDirectory, !hit.node.children.isEmpty
+                                guard !model.isProvisional,
+                                    let hit, hit.node.isDirectory, !hit.node.children.isEmpty
                                 else { return }
                                 withAnimation(
                                     reduceMotion
@@ -85,13 +95,16 @@ struct SunburstView: View {
                             }
                         },
                         onMove: { location in
-                            guard let location else {
-                                model.hoveredSegment = nil
-                                return
+                            let next = location.flatMap {
+                                segment(
+                                    at: $0, center: center,
+                                    innerRadius: innerRadius, ringWidth: ringWidth)
                             }
-                            model.hoveredSegment = segment(
-                                at: location, center: center,
-                                innerRadius: innerRadius, ringWidth: ringWidth)
+                            // Guard on segment ID so moving the pointer within the same wedge
+                            // triggers zero @Observable writes and zero SwiftUI invalidations.
+                            if next?.id != model.hoveredSegment?.id {
+                                model.hoveredSegment = next
+                            }
                         })
                 }
 
@@ -110,9 +123,10 @@ struct SunburstView: View {
                     Button("Move to Trash", role: .destructive) {
                         model.requestDeletion(of: segment)
                     }
-                    // Aggregates stand for many files at once and have no single path to
-                    // delete, so the action would be a lie.
-                    .disabled(segment.node.kind == .aggregate)
+                    // Aggregates stand for many files at once and provisional scan data is
+                    // incomplete — destructive actions stay disabled for both.
+                    .disabled(
+                        segment.node.kind == .aggregate || !model.canPerformDestructiveActions)
                 }
             }
             // The chart is a single accessibility element with a readable summary. Exposing
@@ -128,116 +142,18 @@ struct SunburstView: View {
     }
 
     private var accessibilitySummary: String {
-        guard let root = model.currentRoot else { return "Storage chart, no data" }
+        guard let root = model.displayedRoot else { return "Storage chart, no data" }
         let top = root.children.prefix(5)
             .map { "\($0.name), \($0.size.formattedBytes)" }
             .joined(separator: "; ")
         return "Storage chart for \(root.name), \(root.size.formattedBytes). Largest items: \(top)"
     }
 
-    private func drawSegment(
-        _ segment: SunburstSegment,
-        in context: inout GraphicsContext,
-        center: CGPoint,
-        innerRadius: CGFloat,
-        ringWidth: CGFloat,
-        highlighted: Bool
-    ) {
-        let ringInner = innerRadius + CGFloat(segment.ring) * ringWidth
-        let ringOuter = ringInner + ringWidth - 1.5
-
-        // Canvas angles run counter-clockwise from 3 o'clock; layout angles run clockwise
-        // from 12. Rotating by -90° converts between them.
-        let start = Angle(radians: segment.startAngle - .pi / 2)
-        let end = Angle(radians: segment.endAngle - .pi / 2)
-
-        var path = Path()
-        path.addArc(center: center, radius: ringOuter, startAngle: start, endAngle: end, clockwise: false)
-        path.addArc(center: center, radius: ringInner, startAngle: end, endAngle: start, clockwise: true)
-        path.closeSubpath()
-
-        // Depth is conveyed by lightening the category hue, so a subtree stays visually
-        // tied to its parent as it moves outward.
-        let depthFade = 0.16 * Double(segment.ring)
-        let base = segment.category.color.opacity(highlighted ? 1.0 : 0.88 - depthFade * 0.3)
-
-        // Radial gradient rather than a flat fill: brighter on the inner edge, deeper toward
-        // the rim. That is how a curved, slightly translucent surface catches light, and it
-        // keeps adjacent rings distinguishable without adding borders.
-        context.fill(
-            path,
-            with: .radialGradient(
-                Gradient(colors: [
-                    segment.category.color.mixed(with: .white, amount: 0.22)
-                        .opacity(highlighted ? 1.0 : 0.92 - depthFade * 0.3),
-                    base,
-                ]),
-                center: center,
-                startRadius: ringInner,
-                endRadius: ringOuter))
-
-        // Inner highlight along the leading edge of each ring, mimicking light refracting
-        // through the thickness of the band.
-        var innerEdge = Path()
-        innerEdge.addArc(
-            center: center, radius: ringInner + 0.5, startAngle: start, endAngle: end,
-            clockwise: false)
-        context.stroke(innerEdge, with: .color(.white.opacity(0.28)), lineWidth: 1)
-
-        context.stroke(path, with: .color(.black.opacity(0.18)), lineWidth: 0.5)
-
-        if highlighted {
-            context.stroke(path, with: .color(.white.opacity(0.95)), lineWidth: 2)
-        }
-
-        // Only label wedges with room for a glyph — anything smaller becomes visual noise.
-        if segment.ring == 0, segment.sweep > 0.5 {
-            // Fit the glyph into the band that is actually visible.
-            //
-            // The hub is deliberately drawn wider than the chart's inner hole so the first
-            // ring passes beneath its edge and the glass has something to lens. That edge
-            // reaches past the middle of ring 0, where these glyphs naturally sit, so they
-            // were being clipped by it.
-            //
-            // The leftover band is only just wider than a full-size badge, so sliding the
-            // glyph outward at its usual size drops it off the ring's far edge instead —
-            // trading a clipped symbol for no symbol at all. Sizing it to the band keeps it
-            // whole and keeps the hub's overlap.
-            let bandInner = max(ringInner, innerRadius * hubOverlap)
-            let fits = (ringOuter - bandInner) / 2 - 1
-            let badgeRadius = min(ringWidth * 0.30, 20, fits)
-
-            // Below this it is a dot rather than a symbol, and reads as a blemish on the
-            // wedge rather than as a label.
-            guard badgeRadius >= 7 else { return }
-
-            let placement = bandInner + badgeRadius + 1
-            let angle = segment.midAngle - .pi / 2
-            let point = CGPoint(
-                x: center.x + cos(angle) * placement,
-                y: center.y + sin(angle) * placement)
-
-            // Frosted badge behind the glyph, as in the design mock. Without it the symbol
-            // competes with the wedge colour and reads as a smudge.
-            let badge = Path(
-                ellipseIn: CGRect(
-                    x: point.x - badgeRadius, y: point.y - badgeRadius,
-                    width: badgeRadius * 2, height: badgeRadius * 2))
-            context.fill(badge, with: .color(.white.opacity(0.28)))
-            context.stroke(badge, with: .color(.white.opacity(0.45)), lineWidth: 1)
-
-            var symbol = context.resolve(Image(systemName: segment.category.symbolName))
-            symbol.shading = .color(.white.opacity(0.95))
-            context.draw(symbol, at: point)
-        }
-    }
-
     private func segment(
         at location: CGPoint, center: CGPoint, innerRadius: CGFloat, ringWidth: CGFloat
     ) -> SunburstSegment? {
-        SunburstLayout.segment(
+        model.segmentHitIndex.segment(
             at: (x: Double(location.x - center.x), y: Double(location.y - center.y)),
-            in: model.segments,
             innerRadius: Double(innerRadius),
             ringWidth: Double(ringWidth))
     }
@@ -284,7 +200,7 @@ struct SunburstView: View {
 
     @ViewBuilder
     private func hub(radius: CGFloat) -> some View {
-        let root = model.currentRoot
+        let root = model.displayedRoot
         let focus = hubFocus
         let isSelected = model.selectedSegment?.id == -1
         VStack(spacing: 2) {
@@ -369,5 +285,155 @@ struct SunburstView: View {
                 ?? "Select this folder")
         .accessibilityAddTraits(.isButton)
         .accessibilityLabel(root.map { "Select \($0.name)" } ?? "Select this folder")
+    }
+}
+
+/// Static base rendering of every sunburst wedge. Isolated from hover/selection state and
+/// gated by `Equatable` so pointer movement never repaints the full chart.
+private struct SunburstBaseCanvas: View, Equatable {
+    let segments: [SunburstSegment]
+    let version: Int
+    let center: CGPoint
+    let innerRadius: CGFloat
+    let ringWidth: CGFloat
+    let hubOverlap: CGFloat
+
+    nonisolated static func == (lhs: SunburstBaseCanvas, rhs: SunburstBaseCanvas) -> Bool {
+        lhs.version == rhs.version
+            && lhs.center == rhs.center
+            && lhs.innerRadius == rhs.innerRadius
+            && lhs.ringWidth == rhs.ringWidth
+    }
+
+    var body: some View {
+        Canvas { context, _ in
+            for segment in segments {
+                SunburstRenderer.drawSegment(
+                    segment,
+                    in: &context,
+                    center: center,
+                    innerRadius: innerRadius,
+                    ringWidth: ringWidth,
+                    hubOverlap: hubOverlap,
+                    highlighted: false
+                )
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// Lightweight overlay that draws only the 1–2 currently hovered or selected wedges.
+private struct SunburstHighlightOverlay: View {
+    @Bindable var model: AppModel
+    let center: CGPoint
+    let innerRadius: CGFloat
+    let ringWidth: CGFloat
+    let hubOverlap: CGFloat
+
+    var body: some View {
+        let hovered = model.hoveredSegment
+        let selected = model.selectedSegment
+        Canvas { context, _ in
+            if let selected, selected.ring >= 0 {
+                SunburstRenderer.drawSegment(
+                    selected,
+                    in: &context,
+                    center: center,
+                    innerRadius: innerRadius,
+                    ringWidth: ringWidth,
+                    hubOverlap: hubOverlap,
+                    highlighted: true
+                )
+            }
+            if let hovered, hovered.ring >= 0, hovered.id != selected?.id {
+                SunburstRenderer.drawSegment(
+                    hovered,
+                    in: &context,
+                    center: center,
+                    innerRadius: innerRadius,
+                    ringWidth: ringWidth,
+                    hubOverlap: hubOverlap,
+                    highlighted: true
+                )
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// Shared wedge renderer used by both the static base canvas and the highlight overlay.
+private enum SunburstRenderer {
+    static func drawSegment(
+        _ segment: SunburstSegment,
+        in context: inout GraphicsContext,
+        center: CGPoint,
+        innerRadius: CGFloat,
+        ringWidth: CGFloat,
+        hubOverlap: CGFloat,
+        highlighted: Bool
+    ) {
+        let ringInner = innerRadius + CGFloat(segment.ring) * ringWidth
+        let ringOuter = ringInner + ringWidth - 1.5
+        guard ringOuter > ringInner else { return }
+
+        // Canvas angles run counter-clockwise from 3 o'clock; layout angles run clockwise
+        // from 12. Rotating by -90° converts between them.
+        let start = Angle(radians: segment.startAngle - .pi / 2)
+        let end = Angle(radians: segment.endAngle - .pi / 2)
+
+        var path = Path()
+        path.addArc(center: center, radius: ringOuter, startAngle: start, endAngle: end, clockwise: false)
+        path.addArc(center: center, radius: ringInner, startAngle: end, endAngle: start, clockwise: true)
+        path.closeSubpath()
+
+        // Precomputed gradient: zero per-frame NSColor space conversions.
+        context.fill(
+            path,
+            with: .radialGradient(
+                segment.category.ringGradient(ring: segment.ring, highlighted: highlighted),
+                center: center,
+                startRadius: ringInner,
+                endRadius: ringOuter))
+
+        // Inner highlight along the leading edge of each ring, mimicking light refracting
+        // through the thickness of the band.
+        var innerEdge = Path()
+        innerEdge.addArc(
+            center: center, radius: ringInner + 0.5, startAngle: start, endAngle: end,
+            clockwise: false)
+        context.stroke(innerEdge, with: .color(.white.opacity(0.28)), lineWidth: 1)
+
+        context.stroke(path, with: .color(.black.opacity(0.18)), lineWidth: 0.5)
+
+        if highlighted {
+            context.stroke(path, with: .color(.white.opacity(0.95)), lineWidth: 2)
+        }
+
+        // Only label wedges with room for a glyph — anything smaller becomes visual noise.
+        if segment.ring == 0, segment.sweep > 0.5 {
+            let bandInner = max(ringInner, innerRadius * hubOverlap)
+            let fits = (ringOuter - bandInner) / 2 - 1
+            let badgeRadius = min(ringWidth * 0.30, 20, fits)
+
+            guard badgeRadius >= 7 else { return }
+
+            let placement = bandInner + badgeRadius + 1
+            let angle = segment.midAngle - .pi / 2
+            let point = CGPoint(
+                x: center.x + cos(angle) * placement,
+                y: center.y + sin(angle) * placement)
+
+            let badge = Path(
+                ellipseIn: CGRect(
+                    x: point.x - badgeRadius, y: point.y - badgeRadius,
+                    width: badgeRadius * 2, height: badgeRadius * 2))
+            context.fill(badge, with: .color(.white.opacity(0.28)))
+            context.stroke(badge, with: .color(.white.opacity(0.45)), lineWidth: 1)
+
+            var symbol = context.resolve(Image(systemName: segment.category.symbolName))
+            symbol.shading = .color(.white.opacity(0.95))
+            context.draw(symbol, at: point)
+        }
     }
 }
