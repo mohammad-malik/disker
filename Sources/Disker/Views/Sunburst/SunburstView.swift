@@ -10,6 +10,9 @@ struct SunburstView: View {
     /// Drives the hub's own affordance. Kept here rather than read from the model: nothing
     /// outside this view needs to know the pointer is over the hub.
     @State private var hubHovered = false
+    /// True while the pointer is held down on the hub, so the whole hub — glass and figures
+    /// together — swells under the press and springs back on release.
+    @State private var hubPressed = false
 
     private let hubFraction: CGFloat = 0.30
 
@@ -160,6 +163,12 @@ struct SunburstView: View {
         }
     }
 
+    /// How large the hub is drawn: a hair larger under the pointer, larger again under a press.
+    private func hubScale(_ isInteractive: Bool) -> CGFloat {
+        guard isInteractive else { return 1 }
+        return hubPressed ? 1.06 : (hubHovered ? 1.02 : 1)
+    }
+
     /// Which folder the rings describe. Names rather than node identity, so a rescan that
     /// rebuilds the same folder does not replay the expansion.
     private var chartKey: String {
@@ -291,20 +300,42 @@ struct SunburstView: View {
         .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: chartKey)
         .padding(radius * 0.18)
         .frame(width: radius * 2, height: radius * 2)
+        // Grow the figures with the glass, about the hub's centre.
+        .scaleEffect(hubScale(isInteractive))
+        // …and grow the glass by its frame, not by a scale effect. Inside a glass container a
+        // scale effect enlarges the shape about its centre but leaves the content pinned to
+        // the shape's top-left, so the text slid up and to the left without growing.
+        .frame(width: radius * 2 * hubScale(isInteractive), height: radius * 2 * hubScale(isInteractive))
         // The one tinted surface in the app. Tint is adaptive tone mapping rather than a
         // colour wash — it remaps a range of tones against the brightness underneath — so a
         // light touch is enough to tie the readout to the wedge the pointer is on. Heavier
         // than this and it stops reading as glass and starts reading as coloured plastic,
         // and Apple's warning applies: when everything is tinted, nothing stands out.
-        .floatingGlass(in: Circle(), tint: hubTint.opacity(0.18), interactive: isInteractive)
+        // Not `interactive` glass. Its press response swells the material but leaves the
+        // figures inside at their old size and position, so a click read as the text sliding
+        // up and to the left rather than the hub growing. The press is drawn below instead,
+        // scaling glass and text as one object.
+        .floatingGlass(in: Circle(), tint: hubTint.opacity(0.18))
         .glassEffectID("hub", in: namespace)
         // A hair larger under the pointer, so the shape itself answers "is this clickable?"
-        // before the label does. Small enough that the ring beneath the hub's overhang does
-        // not visibly shift.
-        .scaleEffect(hubHovered && isInteractive ? 1.02 : 1)
+        // before the label does, and larger again under a press, released on a springy curve
+        // so it settles back like the system's own glass.
         .animation(
             reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.85),
             value: hubHovered)
+        .animation(
+            reduceMotion
+                ? nil
+                : (hubPressed
+                    ? .spring(response: 0.2, dampingFraction: 0.8)
+                    : .spring(response: 0.38, dampingFraction: 0.55)),
+            value: hubPressed)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    if isInteractive, !hubPressed { hubPressed = true }
+                }
+                .onEnded { _ in hubPressed = false })
         // Hit testing stays at the hole's real radius. The extra 22% exists to give the
         // material something to lens, and it should not also swallow clicks on the first
         // ring that now passes underneath it.
