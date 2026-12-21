@@ -29,6 +29,16 @@ struct DetailView: View {
                 CleanUpView(model: model, cleanUp: model.cleanUp)
             }
         }
+        // Each sidebar destination is its own page. Moving between them settles the new page
+        // in with a short blur and lift rather than a hard cut; drilling into a folder stays
+        // on the chart page, where the chart animates the change itself.
+        .id(pageKey)
+        .transition(reduceMotion ? .identity : .asymmetric(
+            insertion: .modifier(
+                active: SectionMotion(scale: 0.985, blur: 10, opacity: 0),
+                identity: SectionMotion(scale: 1, blur: 0, opacity: 1)),
+            removal: .opacity.animation(.easeOut(duration: 0.08))))
+        .animation(reduceMotion ? nil : .smooth(duration: 0.34), value: pageKey)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.background)
         // Transient, and above the content rather than part of it — so this is one of the
@@ -48,6 +58,14 @@ struct DetailView: View {
         // `SplitShell` for why: the modifier's panel is clipped by this column, which left it
         // rounded along the top and square along the bottom while the sidebar beside it was
         // rounded all the way round.
+    }
+
+    private var pageKey: String {
+        switch model.section {
+        case .overview, .location: return "chart"
+        case .recommendations: return "recommendations"
+        case .cleanUp: return "cleanUp"
+        }
     }
 
     private func errorBanner(_ message: String) -> some View {
@@ -192,5 +210,19 @@ struct DetailView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityElement(children: .contain)
+    }
+}
+
+/// A page settling in: a touch of scale, a blur that clears, and a fade.
+private struct SectionMotion: ViewModifier {
+    let scale: CGFloat
+    let blur: CGFloat
+    let opacity: Double
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(scale)
+            .blur(radius: blur)
+            .opacity(opacity)
     }
 }

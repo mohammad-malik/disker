@@ -16,25 +16,25 @@ struct CleanUpView: View {
     @Bindable var cleanUp: CleanUpModel
 
     @State private var editingList: MoleListEditor.Kind?
+    /// Which way the last tool switch travelled, so the new page arrives from that side.
+    @State private var travelsForward = true
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        content
+        ZStack {
+            // One page per tool. Switching tools replaces the page with a directional glide,
+            // started by the switcher in the same spring as its highlight, so the two move as
+            // one gesture. The header sits outside this identity, so it never moves.
+            content
+                .id(cleanUp.operation)
+                .transition(pageTransition)
+        }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            // Steps of one tool cross-fade (Preview → Review → Done). Switching tools does
-            // not: it swaps the page in one frame, the way tabs do in System Settings. A
-            // fade between two different pages double-exposes both layouts and both action
-            // bars, which is what read as jumpy.
-            .transaction(value: cleanUp.operation) { transaction in
-                transaction.animation = nil
-                transaction.disablesAnimations = true
-            }
-            .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: phaseKey)
+            // Steps within one tool (Preview → Review → Done) cross-fade.
+            .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: phaseKey)
             // The switcher floats over the content rather than sitting in a strip above it:
-            // whatever scrolls runs underneath, behind the scroll edge effect. Attached after
-            // the animation so the page's cross-fade never reaches it — animating the glass
-            // container made the whole bar slide in from the side and its pill swell.
+            // whatever scrolls runs underneath, behind the scroll edge effect.
             .safeAreaBar(edge: .top) { header }
             .background(.background)
         .onAppear {
@@ -79,10 +79,25 @@ struct CleanUpView: View {
         }
     }
 
+    /// The new page glides in from the side the highlight travelled to, softly blurred, while
+    /// the old one fades out quickly so the two layouts barely overlap.
+    private var pageTransition: AnyTransition {
+        guard !reduceMotion else { return .identity }
+        let distance: CGFloat = travelsForward ? 36 : -36
+        return .asymmetric(
+            insertion: .modifier(
+                active: PageMotion(x: distance, blur: 8, opacity: 0),
+                identity: PageMotion(x: 0, blur: 0, opacity: 1)),
+            removal: .modifier(
+                active: PageMotion(x: -distance * 0.4, blur: 6, opacity: 0),
+                identity: PageMotion(x: 0, blur: 0, opacity: 1)
+            ).animation(.easeOut(duration: 0.1)))
+    }
+
     /// Which step is on screen, for the cross-fade between steps.
     private var phaseKey: String {
         switch cleanUp.phase {
-        case .idle: return "idle-\(cleanUp.operation.rawValue)"
+        case .idle: return "idle"
         case .previewing: return "previewing"
         case .review: return "review"
         case .running: return "running"
@@ -100,16 +115,17 @@ struct CleanUpView: View {
     private var header: some View {
         GlassEffectContainer(spacing: 12) {
             HStack(spacing: 12) {
-                Picker("Tool", selection: $cleanUp.operation) {
-                    ForEach(MoleOperation.allCases) { operation in
-                        Text(operation.title).tag(operation)
+                GlassSegmentedSwitcher(
+                    label: "Tool",
+                    options: MoleOperation.allCases,
+                    selection: $cleanUp.operation,
+                    title: \.title,
+                    willSelect: { from, to in
+                        let all = MoleOperation.allCases
+                        travelsForward =
+                            (all.firstIndex(of: to) ?? 0) > (all.firstIndex(of: from) ?? 0)
                     }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-                .padding(4)
-                .floatingGlass(in: Capsule())
+                )
                 // One preview or run at a time, so Stop always means the one on screen.
                 .disabled(cleanUp.isBusy)
 
@@ -481,5 +497,19 @@ enum PathText {
         if value == home { return "~" }
         if value.hasPrefix(home + "/") { return "~" + value.dropFirst(home.count) }
         return value
+    }
+}
+
+/// The pieces of a page glide: a short horizontal offset, a blur and a fade.
+private struct PageMotion: ViewModifier {
+    let x: CGFloat
+    let blur: CGFloat
+    let opacity: Double
+
+    func body(content: Content) -> some View {
+        content
+            .offset(x: x)
+            .blur(radius: blur)
+            .opacity(opacity)
     }
 }
