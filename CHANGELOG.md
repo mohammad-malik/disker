@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.10 — 2026-12-21
+
+### Debloat macOS
+
+- RemoveMacAI inside Disker is now 1.4.0, up from 1.2.0-beta.1, with the fixes its releases
+  carried for newer macOS versions.
+- New: **the personal knowledge graph.** macOS keeps a database of the people, places and
+  messages in your life, even with Apple Intelligence off. The Debloat window now counts what
+  it holds and which apps it came from, and a switch stops it and empties it. Undo lets macOS
+  build it again. It needs Full Disk Access, and macOS may turn it back on after a restart,
+  in which case the page says so and you can stop it again.
+- The review list reads as a list rather than a column of controls.
+
+### What Disker leaves out
+
+- RemoveMacAI's paid plan, its licence check and its own update check are not in Disker. A
+  patch removes them, so Disker still makes one network request, its own release check, and
+  the daily sync fails if upstream code reaches the network or offers its own updates.
+
 ## v1.9 — 2026-10-29
 
 ### Debloat macOS
