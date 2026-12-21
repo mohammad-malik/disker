@@ -544,6 +544,13 @@ final class CleanUpModel {
         phases[operation] = .idle
         notices[operation] = "Handed to Terminal. Preview again after Mole finishes there."
         diskChangedSinceScan = true
+        // A Clean in Terminal can empty the Trash just like one run here, so the same
+        // bookkeeping applies: Disker's undo entries may point at files that are gone,
+        // and the cached figure describes a disk that is about to change.
+        if operation == .clean {
+            headline = nil
+            onTrashMayHaveBeenEmptied?()
+        }
     }
 
     /// The command a handoff would run, for showing before it does.

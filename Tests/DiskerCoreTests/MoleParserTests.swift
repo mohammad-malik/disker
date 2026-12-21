@@ -309,6 +309,20 @@ struct MoleParserTests {
         #expect(summary.itemCount == 3)
     }
 
+    @Test("A purge row Mole could not size keeps its real path")
+    func purgeUnknownSize() {
+        let output = """
+            ✓ [DRY RUN] ~/Projects/App/node_modules, unknown
+            ✓ [DRY RUN] ~/Projects/Web/.next, 12.0MB
+            """
+        let entries = MoleOutputParser.purgeCandidates(in: output, home: "/Users/alex")
+        #expect(entries.map(\.path) == [
+            "/Users/alex/Projects/App/node_modules", "/Users/alex/Projects/Web/.next",
+        ])
+        #expect(entries[0].size == nil)
+        #expect(entries[1].size != nil)
+    }
+
     @Test("Installer selector rows, including the highlighted one")
     func installers() {
         let (entries, total) = MoleOutputParser.installerCandidates(in: MoleFixtures.installer172)

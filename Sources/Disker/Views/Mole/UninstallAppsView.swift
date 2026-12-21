@@ -123,6 +123,12 @@ struct UninstallAppsView: View {
                     NSWorkspace.shared.activateFileViewerSelecting(paths.map { URL(fileURLWithPath: $0) })
                 }
             }
+            // A search with no hits says so, rather than leaving a blank striped table.
+            .overlay {
+                if rows.isEmpty, !search.isEmpty {
+                    ContentUnavailableView.search(text: search)
+                }
+            }
         }
     }
 

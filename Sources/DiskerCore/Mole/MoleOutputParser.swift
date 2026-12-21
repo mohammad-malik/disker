@@ -235,11 +235,18 @@ public enum MoleOutputParser {
             guard line.hasPrefix("~") || line.hasPrefix("/") else { continue }
             var path = line
             var size: UInt64?
-            if let comma = line.range(of: ", ", options: .backwards),
-                let parsed = firstSize(in: String(line[comma.upperBound...]))
-            {
-                path = String(line[..<comma.lowerBound])
-                size = parsed.bytes
+            // Mole prints `<path>, <size>`, or `<path>, unknown` when sizing timed out
+            // (project.sh). The suffix must be stripped in both cases: left on, the path no
+            // longer names the folder, and Protect would write an entry that protects
+            // nothing while the real folder is still deleted.
+            if let comma = line.range(of: ", ", options: .backwards) {
+                let suffix = line[comma.upperBound...].trimmingCharacters(in: .whitespaces)
+                if suffix == "unknown" {
+                    path = String(line[..<comma.lowerBound])
+                } else if let parsed = firstSize(in: suffix) {
+                    path = String(line[..<comma.lowerBound])
+                    size = parsed.bytes
+                }
             }
             entries.append(
                 MolePathEntry(

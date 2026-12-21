@@ -945,10 +945,17 @@ final class AppModel {
     private func reanalyzeAfterMoleSettingsChange() {
         guard case .loaded(let result) = scanState, !isScanning else { return }
         let generation = treeGeneration
+        let revision = treeRevision
         Task {
             let analyzed = await Self.analyzeOffMain(result)
-            guard generation == treeGeneration, case .loaded = scanState, !isScanning else { return }
+            // A trash or undo while this ran changed the tree it analysed: drop the result
+            // rather than bring back suggestions for things already gone.
+            guard generation == treeGeneration, revision == treeRevision,
+                case .loaded = scanState, !isScanning
+            else { return }
             recommendations = analyzed
+            previousRecommendations = analyzed
+            previousHasRecommendations = true
         }
     }
 

@@ -493,6 +493,21 @@ public enum RecommendationEngine {
                 // so ancestors have already been checked (`checkAncestors: false`).
                 if policy.isExcludedNormalized(normalizedPath, checkAncestors: false) { return }
 
+                // Xcode's irreplaceable folders (Archives with signed builds and dSYMs,
+                // UserData with snippets and key bindings) and any child not on the
+                // regenerable allowlist are closed as whole subtrees. Declining to offer the
+                // folder itself is not enough: the stale-file and generic rules would still
+                // reach a large .xcarchive payload inside it.
+                let depth = components.count
+                if depth >= 4,
+                    components[depth - 4] == "Library",
+                    components[depth - 3] == "Developer",
+                    components[depth - 2] == "Xcode",
+                    !regenerableXcodeDirectories.contains(components[depth - 1])
+                {
+                    return
+                }
+
                 // Holds something protected, so it cannot be offered as a whole — but keep
                 // walking, since unprotected artifacts may still sit inside it.
                 if policy.containsProtectedContentNormalized(normalizedPath) {

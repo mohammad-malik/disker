@@ -382,6 +382,44 @@ struct RecommendationTests {
 
         #expect(found.isEmpty)
     }
+
+    @Test("Nothing inside Xcode Archives or UserData is offered, not even old large files")
+    func xcodeIrreplaceableSubtreesAreClosed() {
+        let longAgo = Date(timeIntervalSinceNow: -400 * 24 * 3600)
+        let archives = directory(
+            "Archives",
+            [
+                directory(
+                    "2024-01-01",
+                    [
+                        directory(
+                            "App.xcarchive.d",
+                            [
+                                file("App.dSYM.bin", 2_000_000_000, accessed: longAgo),
+                                directory("node_modules", [file("big.bin", 300_000_000)]),
+                            ])
+                    ])
+            ])
+        let userData = directory(
+            "UserData", [file("Snippets.bin", 1_500_000_000, accessed: longAgo)])
+        let tree = directory(
+            "Users",
+            [
+                directory(
+                    "alex",
+                    [
+                        directory(
+                            "Library",
+                            [directory("Developer", [directory("Xcode", [archives, userData])])])
+                    ])
+            ])
+
+        let found = RecommendationEngine.analyze(
+            result: result(root: directory("root", [tree]), path: "/"),
+            policy: SafetyPolicy(home: "/Users/alex"))
+
+        #expect(found.isEmpty)
+    }
 }
 
 @Suite("Trash service")

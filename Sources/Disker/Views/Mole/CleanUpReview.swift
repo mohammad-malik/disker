@@ -378,7 +378,8 @@ struct CleanUpReview: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
-            .keyboardShortcut(.defaultAction)
+            // No Return shortcut: the confirmation's Delete Permanently answers Return too,
+            // and two presses of one key must never be enough to delete for good.
             // Purge with empty folders included can be all zero bytes and still real work.
             .disabled(cleanUp.runnablePreview == nil || !hasWorkLeft || cleanUp.whitelistMatcher == nil)
         case .uninstall:
