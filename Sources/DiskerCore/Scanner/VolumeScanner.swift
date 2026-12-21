@@ -94,7 +94,10 @@ public struct VolumeScanner: Sendable {
             excludedPaths: options.normalizedExcludedPaths(),
             boundaries: boundaries,
             registry: InodeRegistry(),
-            reporter: ProgressReporter(emit: onProgress),
+            reporter: ProgressReporter(
+                minIntervalNanoseconds: options.progressIntervalNanoseconds,
+                emit: onProgress
+            ),
             queue: queue,
             cancellation: cancellation
         )
@@ -326,6 +329,7 @@ public struct VolumeScanner: Sendable {
             )
             context.queue.completeLeaf(task: task, node: node, options: context.options)
         } else {
+            context.queue.configureBuckets(count: subdirectories.count)
             context.queue.expandInternal(
                 task: task,
                 leaves: retainedLeaves,
@@ -633,18 +637,40 @@ private final class DirectoryTask: @unchecked Sendable {
     }
 }
 
-/// A shared stack of directories and the pool of workers that drains it.
+/// Per-top-level LIFO stacks drained in round-robin order by the worker pool.
 ///
-/// A stack rather than a queue keeps workers near the subtree they just read (better cache
-/// locality and much lower memory than breadth-first). All `FileNode.directory` construction
-/// and sorting runs outside `condition`'s lock so workers never stall behind a sibling's sort.
+/// Using a LIFO stack *per top-level subtree* keeps workers depth-first inside each subtree
+/// (good cache locality and low peak memory) while round-robin across buckets prevents deep
+/// system trees (`usr`, `System`, `private`) from burying `Users` and `Applications` at the
+/// bottom of a single global stack. All `FileNode.directory` construction and sorting runs
+/// outside `condition`'s lock so workers never stall behind a sibling's sort.
 private final class TraversalQueue: @unchecked Sendable {
+    private static let maxBuckets = 32
+
     private let condition = NSCondition()
-    private var stack: [DirectoryTask] = []
+    private var buckets: [[DirectoryTask]] = [[]]
+    private var nextBucketCursor = 0
+    private var totalQueued = 0
     private var complete = false
     private var cancelled = false
     private var processed = 0
     private var peakDepth = 0
+
+    /// Allocates one LIFO bucket per top-level subtree (capped at `maxBuckets`) before the
+    /// root expands.
+    func configureBuckets(count: Int) {
+        condition.lock()
+        let bucketCount = max(1, min(count, Self.maxBuckets))
+        buckets = Array(repeating: [], count: bucketCount)
+        nextBucketCursor = 0
+        totalQueued = 0
+        condition.unlock()
+    }
+
+    private func bucketIndex(for topLevelIndex: Int) -> Int {
+        guard topLevelIndex >= 0 else { return 0 }
+        return min(topLevelIndex, buckets.count - 1)
+    }
 
     /// Runs `body` on `workerCount` threads until the root directory is assembled or cancelled.
     /// Each worker owns one 64 KB `getattrlistbulk` buffer reused across every directory it reads.
@@ -673,7 +699,10 @@ private final class TraversalQueue: @unchecked Sendable {
     func cancel() {
         condition.lock()
         cancelled = true
-        stack.removeAll(keepingCapacity: false)
+        for index in buckets.indices {
+            buckets[index].removeAll(keepingCapacity: false)
+        }
+        totalQueued = 0
         condition.broadcast()
         condition.unlock()
     }
@@ -683,16 +712,25 @@ private final class TraversalQueue: @unchecked Sendable {
         defer { condition.unlock() }
         while true {
             if complete || cancelled { return nil }
-            if let task = stack.popLast() {
-                processed += 1
-                return task
+            if totalQueued > 0 {
+                let count = buckets.count
+                for offset in 0..<count {
+                    let index = (nextBucketCursor + offset) % count
+                    if let task = buckets[index].popLast() {
+                        nextBucketCursor = (index + 1) % count
+                        totalQueued -= 1
+                        processed += 1
+                        return task
+                    }
+                }
             }
             condition.wait()
         }
     }
 
-    /// Registers an internal directory's leaves and pushes its subdirectories onto the stack.
-    /// Because `subdirectories` is non-empty, `task` cannot finalize yet — no sorting runs here.
+    /// Registers an internal directory's leaves and pushes its subdirectories onto the
+    /// appropriate top-level bucket. Because `subdirectories` is non-empty, `task` cannot
+    /// finalize yet — no sorting runs here.
     func expandInternal(
         task: DirectoryTask,
         leaves: [FileNode],
@@ -715,8 +753,18 @@ private final class TraversalQueue: @unchecked Sendable {
         task.expanded = true
         task.outstanding += subdirectories.count
 
-        stack.append(contentsOf: subdirectories)
-        peakDepth = max(peakDepth, stack.count)
+        if task.parent == nil {
+            // Root expansion: place each top-level directory in its own bucket, reversing
+            // so any entries sharing the final overflow bucket still pop in priority order.
+            for subdir in subdirectories.reversed() {
+                buckets[bucketIndex(for: subdir.topLevelIndex)].append(subdir)
+            }
+        } else {
+            let index = bucketIndex(for: task.topLevelIndex)
+            buckets[index].append(contentsOf: subdirectories)
+        }
+        totalQueued += subdirectories.count
+        peakDepth = max(peakDepth, totalQueued)
         condition.broadcast()
         condition.unlock()
     }

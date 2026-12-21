@@ -75,4 +75,20 @@ struct VolumeBoundaryTests {
         // more bytes than it has.
         #expect(result.root.size < capacity)
     }
+
+    @Test("Concurrent VolumeBoundaries lookups are thread-safe via getmntinfo_r_np")
+    func concurrentBoundaryDiscoveryIsThreadSafe() async {
+        await withTaskGroup(of: Bool.self) { group in
+            for _ in 0..<8 {
+                group.addTask {
+                    let boundaries = VolumeBoundaries(scanRoot: "/System/Volumes/Data")
+                    return !boundaries.isBoundary("/System/Volumes/Data")
+                        && !boundaries.isBoundary("/Users")
+                }
+            }
+            for await ok in group {
+                #expect(ok)
+            }
+        }
+    }
 }

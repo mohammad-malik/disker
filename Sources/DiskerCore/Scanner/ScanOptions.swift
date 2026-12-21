@@ -39,6 +39,10 @@ public struct ScanOptions: Sendable {
     /// locations. Defaults to `["/Users/"]`; overridable in tests for fixture directories.
     var tccUsersPrefixes: [String]
 
+    /// Coalescing interval for `ProgressReporter`. Defaults to 125 ms (~8 Hz); overridable
+    /// in tests to observe per-directory traversal ordering.
+    var progressIntervalNanoseconds: UInt64
+
     public init(
         smallFileThreshold: UInt64 = 1024 * 1024,
         maxChildrenPerDirectory: Int = 256,
@@ -54,6 +58,7 @@ public struct ScanOptions: Sendable {
         self.excludedPaths = excludedPaths
         self.skipTCCProtectedLocations = skipTCCProtectedLocations
         self.tccUsersPrefixes = ["/Users/"]
+        self.progressIntervalNanoseconds = 125_000_000
     }
 
     public static let defaultExclusions: Set<String> = [
@@ -208,17 +213,22 @@ public struct ScanProgress: Sendable {
     public let currentPath: String
     /// Per-top-level-entry live byte counters for progressive UI rendering.
     public let topLevelEntries: [TopLevelProgress]
+    /// Monotonically increasing sequence number assigned inside `ProgressReporter`'s lock so
+    /// out-of-order hops to the main actor can be dropped cleanly.
+    public let sequence: UInt64
 
     public init(
         filesScanned: Int,
         bytesScanned: UInt64,
         currentPath: String,
-        topLevelEntries: [TopLevelProgress] = []
+        topLevelEntries: [TopLevelProgress] = [],
+        sequence: UInt64 = 0
     ) {
         self.filesScanned = filesScanned
         self.bytesScanned = bytesScanned
         self.currentPath = currentPath
         self.topLevelEntries = topLevelEntries
+        self.sequence = sequence
     }
 }
 

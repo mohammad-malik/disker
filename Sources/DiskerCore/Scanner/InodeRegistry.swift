@@ -61,15 +61,19 @@ final class ProgressReporter: @unchecked Sendable {
     private var slots: [TopLevelSlot] = []
     private var lastReportNanos: UInt64 = 0
     private var emittedCount = 0
+    private var sequence: UInt64 = 0
     private let minIntervalNanos: UInt64
+    private let nowNanos: @Sendable () -> UInt64
     private let emit: @Sendable (ScanProgress) -> Void
 
     /// Default interval is 125 ms (8 Hz), right in the 5–10 Hz sweet spot.
     init(
         minIntervalNanoseconds: UInt64 = 125_000_000,
+        nowNanos: @escaping @Sendable () -> UInt64 = { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) },
         emit: @escaping @Sendable (ScanProgress) -> Void
     ) {
         self.minIntervalNanos = minIntervalNanoseconds
+        self.nowNanos = nowNanos
         self.emit = emit
     }
 
@@ -83,9 +87,10 @@ final class ProgressReporter: @unchecked Sendable {
             bytes &+= slot.bytes
         }
         if !initialSlots.isEmpty {
-            lastReportNanos = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            lastReportNanos = nowNanos()
             emittedCount += 1
-            initialSnapshot = makeSnapshotLocked(path: rootPath)
+            sequence += 1
+            initialSnapshot = makeSnapshotLocked(path: rootPath, sequence: sequence)
         }
         lock.unlock()
 
@@ -93,7 +98,6 @@ final class ProgressReporter: @unchecked Sendable {
     }
 
     func record(files newFiles: Int, bytes newBytes: UInt64, topLevelIndex: Int, path: String) {
-        let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         var snapshot: ScanProgress?
         lock.lock()
         files += newFiles
@@ -102,10 +106,14 @@ final class ProgressReporter: @unchecked Sendable {
             slots[topLevelIndex].bytes &+= newBytes
             slots[topLevelIndex].files += newFiles
         }
-        if lastReportNanos == 0 || now &- lastReportNanos >= minIntervalNanos {
+        // Sample the clock inside the lock so two workers cannot race on `lastReportNanos`
+        // and compare without wrapping subtraction.
+        let now = nowNanos()
+        if lastReportNanos == 0 || (now >= lastReportNanos && now - lastReportNanos >= minIntervalNanos) {
             lastReportNanos = now
             emittedCount += 1
-            snapshot = makeSnapshotLocked(path: path)
+            sequence += 1
+            snapshot = makeSnapshotLocked(path: path, sequence: sequence)
         }
         lock.unlock()
 
@@ -114,7 +122,7 @@ final class ProgressReporter: @unchecked Sendable {
         if let snapshot { emit(snapshot) }
     }
 
-    private func makeSnapshotLocked(path: String) -> ScanProgress {
+    private func makeSnapshotLocked(path: String, sequence: UInt64) -> ScanProgress {
         let entries = slots.map {
             TopLevelProgress(
                 name: $0.name,
@@ -128,7 +136,8 @@ final class ProgressReporter: @unchecked Sendable {
             filesScanned: files,
             bytesScanned: bytes,
             currentPath: path,
-            topLevelEntries: entries
+            topLevelEntries: entries,
+            sequence: sequence
         )
     }
 
