@@ -41,13 +41,13 @@ struct DiskerCommands: Commands {
                 Task { await model.scan() }
             }
             .keyboardShortcut("r", modifiers: .command)
-            .disabled(isScanning || model.cleanUp.isRunning)
+            .disabled(model.isScanning || model.cleanUp.isRunning)
 
             Button("Stop Scanning") {
                 model.cancelScan()
             }
             .keyboardShortcut(".", modifiers: .command)
-            .disabled(!isScanning)
+            .disabled(!model.isScanning)
 
             Divider()
 
@@ -78,13 +78,13 @@ struct DiskerCommands: Commands {
                 model.drillUp(to: max(0, model.drillPath.count - 2))
             }
             .keyboardShortcut(.upArrow, modifiers: .command)
-            .disabled(model.drillPath.count <= 1)
+            .disabled(model.isScanning || model.drillPath.count <= 1)
 
             Button("Back to Root") {
                 model.drillUp(to: 0)
             }
             .keyboardShortcut(.upArrow, modifiers: [.command, .shift])
-            .disabled(model.drillPath.count <= 1)
+            .disabled(model.isScanning || model.drillPath.count <= 1)
 
             Divider()
 
@@ -94,7 +94,9 @@ struct DiskerCommands: Commands {
                 }
             }
             .keyboardShortcut("r", modifiers: [.command, .shift])
-            .disabled(model.selectedSegment == nil && model.hoveredSegment == nil)
+            .disabled(
+                model.isScanning
+                    || (model.selectedSegment == nil && model.hoveredSegment == nil))
 
             Button("Copy Path") {
                 if let segment = model.selectedSegment ?? model.hoveredSegment {
@@ -102,7 +104,9 @@ struct DiskerCommands: Commands {
                 }
             }
             .keyboardShortcut("c", modifiers: [.command, .option])
-            .disabled(model.selectedSegment == nil && model.hoveredSegment == nil)
+            .disabled(
+                model.isScanning
+                    || (model.selectedSegment == nil && model.hoveredSegment == nil))
 
             Divider()
 
@@ -115,8 +119,11 @@ struct DiskerCommands: Commands {
             }
             .keyboardShortcut(.delete, modifiers: .command)
             .disabled(
-                model.selectedSegment == nil
-                    || model.selectedSegment?.node.kind == .aggregate)
+                !model.canPerformDestructiveActions
+                    || model.cleanUp.isRunning
+                    || model.selectedSegment == nil
+                    || model.selectedSegment?.node.kind == .aggregate
+                    || model.selectedSegment?.components.isEmpty == true)
         }
 
         CommandGroup(after: .toolbar) {
@@ -146,10 +153,5 @@ struct DiskerCommands: Commands {
             }
             .keyboardShortcut("s", modifiers: [.command, .control])
         }
-    }
-
-    private var isScanning: Bool {
-        if case .scanning = model.scanState { return true }
-        return false
     }
 }

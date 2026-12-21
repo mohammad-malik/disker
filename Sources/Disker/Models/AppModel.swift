@@ -81,6 +81,7 @@ final class AppModel {
     /// shared with the Locations rows, so without this a drill made under "Users" would still
     /// be showing when the user asked for the whole disk.
     func select(_ newSection: Section) {
+        if case .location = newSection, isScanning { return }
         section = newSection
         switch newSection {
         case .overview:
@@ -102,11 +103,25 @@ final class AppModel {
     }
 
     /// A node's name as the window should show it: the volume's friendly name for the scan
-    /// root, the folder's own name for everything else.
+    /// root (loaded or provisional), the folder's own name for everything else.
     func displayName(of node: FileNode?) -> String? {
         guard let node else { return nil }
         if let root = drillPath.first, node === root { return volumeDisplayName }
+        if let provisional = provisionalSnapshot?.root, node === provisional {
+            return volumeDisplayName
+        }
         return node.name
+    }
+
+    /// Formats a live scan path for status display, replacing `/System/Volumes/Data` with
+    /// the volume's friendly name or user-facing path.
+    func displayScanPath(_ rawPath: String) -> String {
+        if rawPath == scanRoot { return volumeDisplayName }
+        if scanRoot == "/System/Volumes/Data" {
+            let stripped = ScanOptions.stripDataVolumePrefix(rawPath)
+            return stripped == "/" ? volumeDisplayName : stripped
+        }
+        return rawPath
     }
     /// The inspector is collapsible; the chart is the point of the window and deserves the
     /// space on a laptop display.
@@ -164,6 +179,10 @@ final class AppModel {
     /// property is also cleared programmatically on rescan and on drilling, and none of
     /// those should reopen a panel the user closed.
     func selectFromClick(_ segment: SunburstSegment?) {
+        guard !isScanning else {
+            selectedSegment = nil
+            return
+        }
         selectedSegment = segment
         guard segment != nil, !showsInspector else { return }
         showsInspector = true
@@ -179,7 +198,7 @@ final class AppModel {
     /// segment id and hit-tests by ring, and both start at 0, so a negative pair cannot be
     /// mistaken for a wedge and light one up.
     var currentRootSegment: SunburstSegment? {
-        guard let root = currentRoot else { return nil }
+        guard !isScanning, let root = currentRoot else { return nil }
         return SunburstSegment(
             id: -1, node: root, ring: -1, startAngle: 0, endAngle: 2 * .pi,
             category: StorageCategory.classify(components: rootComponents),
@@ -188,7 +207,7 @@ final class AppModel {
 
     /// Selects the folder the chart is centred on, as the hub's click does.
     func selectCurrentRoot() {
-        guard let segment = currentRootSegment else { return }
+        guard !isScanning, let segment = currentRootSegment else { return }
         selectFromClick(segment)
     }
 
@@ -202,7 +221,7 @@ final class AppModel {
         }
     }
     /// True from the start of a scan until its recommendations have been worked out.
-    private(set) var recommendationsPending = true
+    private(set) var recommendationsPending = false
     /// Grouped once on assignment, so the view never re-derives it while scrolling.
     private(set) var recommendationGroups: [RecommendationGroup] = []
     /// Cached sum of `.safe` recommendations, avoiding per-body filtering in SidebarView.
@@ -224,12 +243,21 @@ final class AppModel {
     private(set) var windowSubtitle: String = ""
     /// Cached top-level directories from the active (or provisional) scan for sidebar display.
     private(set) var topLevelLocations: [FileNode] = []
+    /// True when the most recent scan ended in cancellation with no prior tree to restore,
+    /// so `.idle` renders a "Scan stopped" state with a Scan action.
+    private(set) var lastScanWasCancelled = false
 
     /// Cooperative cancellation flag and active scan task.
     private(set) var scanCancellationRequested = false
     private var activeScanTask: Task<ScanResult, Error>?
-    /// Retained across a re-scan so cancelling restores the previous finished tree cleanly.
+    /// Retained across a re-scan so cancelling restores the previous finished tree and its
+    /// recommendations coherently.
     private var previousLoadedResult: ScanResult?
+    private var previousRecommendations: [Recommendation] = []
+    private var previousHasRecommendations = false
+    /// Highest `ScanProgress.sequence` applied in the current scan so out-of-order main-actor
+    /// hops never rewind the provisional chart.
+    private var lastProvisionalSequence: UInt64 = 0
 
     /// Optional override for skipping TCC-protected folders when Full Disk Access is absent.
     /// `nil` automatically skips TCC locations whenever `hasFullDiskAccess` is `false`.
@@ -369,6 +397,10 @@ final class AppModel {
     /// Bumped whenever the window starts describing something else, so a background pass
     /// still in flight for the old thing knows to throw its result away.
     private var treeGeneration = 0
+    /// Bumped on every local tree mutation (delete, undo, scan, volume switch) so an
+    /// in-flight reconcile pass drops its stale commit and lets the queued pass reconcile
+    /// against the latest tree.
+    private var treeRevision = 0
 
     func refreshVolumes() {
         // Single mount discovery per launch / refresh (S11).
@@ -384,12 +416,13 @@ final class AppModel {
     func select(_ volume: Volume) async {
         guard volume.id != selectedVolume?.id else { return }
         cancelScan()
+        cancelReconcile()
         treeGeneration += 1
-        // The pass still draining belongs to the old disk, so its "updating…" note
-        // does not describe this one.
-        isReconciling = false
-        pendingReconcileParents = []
+        treeRevision += 1
         previousLoadedResult = nil
+        previousRecommendations = []
+        previousHasRecommendations = false
+        lastScanWasCancelled = false
         selectedVolume = volume
         drillPath = []
         provisionalSnapshot = nil
@@ -400,6 +433,9 @@ final class AppModel {
         topLevelLocations = []
         selectedSegment = nil
         hoveredSegment = nil
+        pendingDeletion = nil
+        pendingTrashEmpty = nil
+        pendingClusterTrash = nil
         recommendations = []
         refreshVolume()
         await scan()
@@ -407,9 +443,12 @@ final class AppModel {
 
     var currentRoot: FileNode? { drillPath.last }
 
-    /// The root currently shown in the chart: the drilled folder when loaded, or the
-    /// streaming provisional root while a scan is in flight.
-    var displayedRoot: FileNode? { currentRoot ?? provisionalSnapshot?.root }
+    /// The root currently shown in the chart: the streaming provisional root while scanning,
+    /// or the drilled folder when loaded.
+    var displayedRoot: FileNode? {
+        if isScanning { return provisionalSnapshot?.root }
+        return currentRoot
+    }
 
     var breadcrumb: [FileNode] { drillPath }
 
@@ -420,18 +459,8 @@ final class AppModel {
     /// Ring-bucketed O(log k) hit-test index built alongside `segments`.
     private(set) var segmentHitIndex = SunburstHitIndex(segments: [])
 
-    /// Retained for compatibility; fresh scans are always used on launch (S1).
-    var cachedAt: Date?
-
     func refreshVolume() {
         volume = VolumeInfo.current(for: scanRoot)
-    }
-
-    /// Full-tree plist cache has been removed from the launch and post-scan paths (S1).
-    /// Always returns `false` so launches go straight into a fresh progressive scan.
-    @discardableResult
-    func loadCachedScan() async -> Bool {
-        false
     }
 
     func makeScanOptions() -> ScanOptions {
@@ -440,17 +469,21 @@ final class AppModel {
     }
 
     func scan() async {
-        // Cancel any in-flight scan before starting a new one.
+        // Cancel any in-flight scan or background reconcile before starting a new scan.
         if isScanning {
             activeScanTask?.cancel()
             activeScanTask = nil
         }
+        cancelReconcile()
 
         if case .loaded(let existing) = scanState {
             previousLoadedResult = existing
+            previousRecommendations = recommendations
+            previousHasRecommendations = !recommendationsPending
         }
 
         treeGeneration += 1
+        treeRevision += 1
         let generation = treeGeneration
         let targetRoot = scanRoot
 
@@ -460,8 +493,26 @@ final class AppModel {
         let activeScanner = VolumeScanner(options: scanOptions)
 
         scanCancellationRequested = false
+        lastScanWasCancelled = false
+        lastProvisionalSequence = 0
         isScanning = true
         provisionalSnapshot = nil
+        drillPath = []
+        selectedSegment = nil
+        hoveredSegment = nil
+        pendingDeletion = nil
+        pendingTrashEmpty = nil
+        pendingClusterTrash = nil
+        topLevelLocations = []
+        segments = []
+        segmentsVersion += 1
+        segmentHitIndex = SunburstHitIndex(segments: [])
+        legendTotals = []
+        // Hide stale recommendations from the previous scan while the new scan and its
+        // analysis are in flight. `recommendations.didSet` clears `recommendationsPending`,
+        // so set `recommendationsPending = true` right afterwards.
+        recommendations = []
+        recommendationsPending = true
         scanState = .scanning(nil)
         updateWindowSubtitle()
         refreshVolume()
@@ -496,11 +547,14 @@ final class AppModel {
 
             activeScanTask = nil
             previousLoadedResult = result
+            previousRecommendations = []
+            previousHasRecommendations = false
             provisionalSnapshot = nil
             isScanning = false
+            selectedSegment = nil
+            hoveredSegment = nil
             scanState = .loaded(result)
             drillPath = [result.root]
-            cachedAt = nil
             topLevelLocations = result.root.children.filter(\.isDirectory)
             rebuildSegments()
             updateWindowSubtitle()
@@ -514,6 +568,8 @@ final class AppModel {
                 "Timing scan_done_to_recommendations_ready_ms=\(analyzeMs) count=\(analyzed.count)"
             )
             recommendations = analyzed
+            previousRecommendations = analyzed
+            previousHasRecommendations = true
 
             // Only raise the access prompt when it would change the numbers, and never again
             // once the user chose to scan without access: protected folders are skipped on
@@ -532,6 +588,17 @@ final class AppModel {
             activeScanTask = nil
             provisionalSnapshot = nil
             isScanning = false
+            scanCancellationRequested = false
+            drillPath = []
+            selectedSegment = nil
+            hoveredSegment = nil
+            topLevelLocations = []
+            segments = []
+            segmentsVersion += 1
+            segmentHitIndex = SunburstHitIndex(segments: [])
+            legendTotals = []
+            recommendations = []
+            recommendationsPending = false
             scanState = .failed(error.localizedDescription)
             updateWindowSubtitle()
         }
@@ -543,12 +610,29 @@ final class AppModel {
         provisionalSnapshot = nil
         isScanning = false
         scanCancellationRequested = false
+        selectedSegment = nil
+        hoveredSegment = nil
         if let previous = previousLoadedResult, previous.rootPath == scanRoot {
+            lastScanWasCancelled = false
             scanState = .loaded(previous)
             drillPath = [previous.root]
             topLevelLocations = previous.root.children.filter(\.isDirectory)
             rebuildSegments()
+            if previousHasRecommendations {
+                recommendations = previousRecommendations
+            } else {
+                recommendations = []
+                recommendationsPending = true
+                Task { [weak self] in
+                    let analyzed = await Self.analyzeOffMain(previous)
+                    guard let self, generation == self.treeGeneration else { return }
+                    self.recommendations = analyzed
+                    self.previousRecommendations = analyzed
+                    self.previousHasRecommendations = true
+                }
+            }
         } else {
+            lastScanWasCancelled = true
             scanState = .idle
             drillPath = []
             topLevelLocations = []
@@ -556,11 +640,18 @@ final class AppModel {
             segmentsVersion += 1
             segmentHitIndex = SunburstHitIndex(segments: [])
             legendTotals = []
+            recommendations = []
+            recommendationsPending = false
         }
         updateWindowSubtitle()
     }
 
     private func applyProvisionalProgress(_ progress: ScanProgress) {
+        if progress.sequence > 0 {
+            guard progress.sequence > lastProvisionalSequence else { return }
+            lastProvisionalSequence = progress.sequence
+        }
+
         scanState = .scanning(progress)
 
         let rootName = (scanRoot as NSString).lastPathComponent
@@ -647,7 +738,9 @@ final class AppModel {
     /// happens on the click and offers ⌘Z; emptying the Trash is permanent, so it stops for
     /// a confirmation the way a deletion from the chart does.
     func act(on recommendation: Recommendation) {
-        guard canPerformDestructiveActions else { return }
+        guard canPerformDestructiveActions, !recommendationsPending,
+            validateInCurrentLoadedTree(path: recommendation.path) != nil
+        else { return }
         switch recommendation.action {
         case .moveToTrash:
             trash(recommendation)
@@ -668,7 +761,9 @@ final class AppModel {
     /// there. A group is a dozen folders and several gigabytes in one gesture, which is worth
     /// a sentence naming what is about to happen even though it is just as reversible.
     func requestTrashing(of cluster: RecommendationCluster) {
-        guard canPerformDestructiveActions else { return }
+        guard canPerformDestructiveActions, !recommendationsPending,
+            cluster.items.contains(where: { validateInCurrentLoadedTree(path: $0.path) != nil })
+        else { return }
         pendingClusterTrash = cluster
     }
 
@@ -678,15 +773,20 @@ final class AppModel {
     /// on the undo stack would mean fifteen ⌘Z presses to reverse what took a single click,
     /// and a half-undone group is a state nobody asked for.
     func confirmClusterTrash() {
-        guard canPerformDestructiveActions, let cluster = pendingClusterTrash else { return }
+        guard canPerformDestructiveActions, !recommendationsPending,
+            let cluster = pendingClusterTrash
+        else { return }
         pendingClusterTrash = nil
 
-        let (trashed, failures) = TrashService.moveToTrash(paths: cluster.items.map(\.path))
+        let validItems = cluster.items.filter { validateInCurrentLoadedTree(path: $0.path) != nil }
+        guard !validItems.isEmpty else { return }
+
+        let (trashed, failures) = TrashService.moveToTrash(paths: validItems.map(\.path))
         if let first = failures.first {
             lastError =
                 trashed.isEmpty
                 ? first.localizedDescription
-                : "Moved \(trashed.count) of \(cluster.items.count). "
+                : "Moved \(trashed.count) of \(validItems.count). "
                     + first.localizedDescription
         }
         guard !trashed.isEmpty else { return }
@@ -694,11 +794,11 @@ final class AppModel {
         // Only the members that actually moved. A locked folder stays on disk, so it keeps its
         // row and its place in the chart.
         let moved = Set(trashed.map(\.originalPath))
-        let removed = cluster.items.filter { moved.contains($0.path) }
+        let removed = validItems.filter { moved.contains($0.path) }
         recommendations.removeAll { item in removed.contains { $0.id == item.id } }
 
         // Same as a single deletion: edit what we already know now, then re-scan only the
-        // affected parent subtrees behind it (S9).
+        // affected parent subtrees (and the Trash folder receiving the moved items) behind it.
         var detached: [(node: FileNode, components: [String])] = []
         var affectedParents: [[String]] = []
         for item in removed {
@@ -708,6 +808,7 @@ final class AppModel {
             detached.append((node, components))
             affectedParents.append(Array(components.dropLast()))
         }
+        affectedParents.append(contentsOf: trashDestinationComponents(for: trashed))
         reconcile(parentSubtrees: affectedParents)
 
         undoManager.registerUndo(withTarget: self) { model in
@@ -741,16 +842,19 @@ final class AppModel {
     /// partly because those entries restore *from* the Trash, so this is the one operation
     /// that can invalidate every one of them at once.
     func confirmEmptyTrash() {
-        guard canPerformDestructiveActions, let recommendation = pendingTrashEmpty else { return }
+        guard canPerformDestructiveActions, !recommendationsPending,
+            let recommendation = pendingTrashEmpty
+        else { return }
         pendingTrashEmpty = nil
+        guard let (_, trashComponents) = validateInCurrentLoadedTree(path: recommendation.path)
+        else { return }
 
         let (freed, failures) = TrashService.emptyTrash(at: recommendation.path)
         if freed > 0 {
             undoManager.removeAllActions()
         }
 
-        let trashComponents = treeComponents(forAbsolute: recommendation.path)
-        let trashParent = trashComponents.map { Array($0.dropLast()) }
+        let trashParent = Array(trashComponents.dropLast())
 
         // A partial empty leaves files on disk, so neither the row nor the tree may be
         // dropped. The row is the only way to retry what is left, and removing the node would
@@ -773,15 +877,16 @@ final class AppModel {
         // The folder still exists, now empty. Dropping the node is the honest edit for the
         // *sizes*, which is what the chart shows, and the targeted subtree rescan puts the
         // empty folder back a moment later.
-        if let trashComponents {
-            removeFromTree(at: trashComponents)
-        }
+        removeFromTree(at: trashComponents)
         reconcile(parentComponents: trashParent)
     }
 
     /// Moves a suggestion's target to the Trash and registers the inverse with the
     /// UndoManager, so Cmd+Z puts it straight back.
     private func trash(_ recommendation: Recommendation) {
+        guard let (_, components) = validateInCurrentLoadedTree(path: recommendation.path) else {
+            return
+        }
         let (trashed, failures) = TrashService.moveToTrash(paths: [recommendation.path])
 
         if let first = failures.first {
@@ -793,11 +898,11 @@ final class AppModel {
         recommendations.removeAll { $0.id == recommendation.id }
 
         // Same treatment as a deletion from the chart: update what we already know now, and
-        // re-scan only the affected parent subtree behind it.
-        let components = treeComponents(forAbsolute: recommendation.path)
-        let parentComponents = components.map { Array($0.dropLast()) }
-        let removed = components.flatMap { removeFromTree(at: $0) }
-        reconcile(parentComponents: parentComponents)
+        // re-scan only the affected parent subtree (plus the Trash directory) behind it.
+        let parentComponents = Array(components.dropLast())
+        let reconcileTargets = [parentComponents] + trashDestinationComponents(for: trashed)
+        let removed = removeFromTree(at: components)
+        reconcile(parentSubtrees: reconcileTargets)
 
         undoManager.registerUndo(withTarget: self) { model in
             let restoreFailures = TrashService.restore(trashed)
@@ -808,10 +913,10 @@ final class AppModel {
                 model.recommendations.sort {
                     $0.tier == $1.tier ? $0.size > $1.size : $0.tier < $1.tier
                 }
-                if let removed, let components {
+                if let removed {
                     model.insertIntoTree(removed, at: components)
                 }
-                model.reconcile(parentComponents: parentComponents)
+                model.reconcile(parentSubtrees: reconcileTargets)
             }
         }
         undoManager.setActionName("Move \(recommendation.title) to Trash")
@@ -859,7 +964,7 @@ final class AppModel {
     /// began with `Users`, and handed `/System/Volumes/Data/mohammadmalik` to Reveal in
     /// Finder, Copy Path, and Move to Trash.
     func drillDown(into segment: SunburstSegment) {
-        guard segment.node.isDirectory, !segment.node.children.isEmpty else { return }
+        guard !isScanning, segment.node.isDirectory, !segment.node.children.isEmpty else { return }
         guard let root = currentRoot,
             let chain = root.chain(to: segment.components.dropFirst(rootComponents.count)),
             !chain.isEmpty
@@ -968,21 +1073,29 @@ final class AppModel {
     /// Deletion from the chart is confirmed rather than immediate: a wedge is a small target,
     /// clicks there are exploratory, and the sizes involved run to gigabytes.
     func requestDeletion(of segment: SunburstSegment) {
-        guard canPerformDestructiveActions else { return }
+        guard segment.node.kind != .aggregate, !segment.components.isEmpty else { return }
+        let targetPath = absolutePath(for: segment)
+        guard let (_, validatedComponents) = validateInCurrentLoadedTree(path: targetPath),
+            validatedComponents == segment.components
+        else { return }
         pendingDeletion = (
-            path: absolutePath(for: segment),
+            path: targetPath,
             name: segment.node.name,
             size: segment.node.size,
             // Carried through the confirmation so the tree edit afterwards does not have to
             // re-derive the position by parsing the absolute path back apart.
-            components: segment.components
+            components: validatedComponents
         )
     }
 
     /// Performs the confirmed deletion, registering undo.
     func confirmDeletion() {
-        guard canPerformDestructiveActions, let pending = pendingDeletion else { return }
+        guard let pending = pendingDeletion else { return }
         pendingDeletion = nil
+        guard !pending.components.isEmpty,
+            let (_, validatedComponents) = validateInCurrentLoadedTree(path: pending.path),
+            validatedComponents == pending.components
+        else { return }
 
         let (trashed, failures) = TrashService.moveToTrash(paths: [pending.path])
         if let failure = failures.first {
@@ -992,10 +1105,12 @@ final class AppModel {
         guard !trashed.isEmpty else { return }
 
         // The chart updates now from what we already know, then reconciles only the affected
-        // parent subtree behind it (S9) rather than re-walking the entire disk.
+        // parent subtree (plus the Trash directory receiving the item) behind it rather than
+        // re-walking the entire disk.
         let parentComponents = Array(pending.components.dropLast())
+        let reconcileTargets = [parentComponents] + trashDestinationComponents(for: trashed)
         let removed = removeFromTree(at: pending.components)
-        reconcile(parentComponents: parentComponents)
+        reconcile(parentSubtrees: reconcileTargets)
 
         undoManager.registerUndo(withTarget: self) { model in
             let restoreFailures = TrashService.restore(trashed)
@@ -1006,7 +1121,7 @@ final class AppModel {
             if let removed {
                 model.insertIntoTree(removed, at: pending.components)
             }
-            model.reconcile(parentComponents: parentComponents)
+            model.reconcile(parentSubtrees: reconcileTargets)
         }
         undoManager.setActionName("Move \(pending.name) to Trash")
     }
@@ -1016,15 +1131,62 @@ final class AppModel {
     /// Whether a background re-walk is running behind an already-updated chart.
     private(set) var isReconciling = false
 
-    /// Splits an absolute path into components relative to the scan root.
-    ///
-    /// `nil` when the path lies outside the tree currently on screen — a suggestion on
-    /// another volume, say — in which case there is nothing local to edit and the background
-    /// pass is the whole update.
+    /// Splits an absolute path into components relative to `scanRoot`, requiring a real path
+    /// boundary so `/Volumes/Disk` never prefix-matches `/Volumes/Disk2/...`.
     private func treeComponents(forAbsolute path: String) -> [String]? {
-        guard path.hasPrefix(scanRoot) else { return nil }
-        let components = path.dropFirst(scanRoot.count).split(separator: "/").map(String.init)
+        if scanRoot == "/" {
+            guard path.hasPrefix("/") else { return nil }
+            let components = path.dropFirst().split(separator: "/").map(String.init)
+            return components.isEmpty ? nil : components
+        }
+        guard path.hasPrefix(scanRoot + "/") else { return nil }
+        let components = path.dropFirst(scanRoot.count + 1).split(separator: "/").map(String.init)
         return components.isEmpty ? nil : components
+    }
+
+    /// Confirms that `path` belongs to the currently loaded tree and selected volume before
+    /// any destructive action executes.
+    private func validateInCurrentLoadedTree(path: String) -> (
+        result: ScanResult, components: [String]
+    )? {
+        guard canPerformDestructiveActions,
+            case .loaded(let result) = scanState,
+            result.rootPath == scanRoot,
+            let components = treeComponents(forAbsolute: path),
+            result.root.chain(to: components) != nil
+        else { return nil }
+        return (result, components)
+    }
+
+    /// Resolves the Trash directory (e.g. `Users/<me>/.Trash`) that received `trashed` items
+    /// so background reconciliation updates `~/.Trash`'s size and the "Empty the Trash"
+    /// recommendation without re-walking the whole home folder.
+    private func trashDestinationComponents(for trashed: [TrashService.TrashedItem]) -> [[String]] {
+        var unique: [[String]] = []
+        for item in trashed {
+            let trashDir = item.trashedURL.deletingLastPathComponent().path
+            let resolved: [String]?
+            if let direct = treeComponents(forAbsolute: trashDir) {
+                resolved = direct
+            } else if scanRoot == "/System/Volumes/Data", trashDir.hasPrefix("/"),
+                !trashDir.hasPrefix("/System/Volumes/Data/")
+            {
+                resolved = treeComponents(forAbsolute: "/System/Volumes/Data" + trashDir)
+            } else {
+                resolved = nil
+            }
+            if let resolved, !unique.contains(resolved) {
+                unique.append(resolved)
+            }
+        }
+        return unique
+    }
+
+    private func cancelReconcile() {
+        reconcileTask?.cancel()
+        reconcileTask = nil
+        pendingReconcileParents = []
+        isReconciling = false
     }
 
     /// Drops the node at `components` and returns it, so undo can put it back.
@@ -1056,6 +1218,7 @@ final class AppModel {
     /// `drillPath` holds node references, and the edit rebuilt the spine, so those have to be
     /// re-resolved by name or the breadcrumb keeps pointing at the pre-edit objects.
     private func adopt(root: FileNode, from previous: ScanResult) {
+        treeRevision += 1
         let components = rootComponents
         let updated = ScanResult(
             root: root,
@@ -1082,22 +1245,27 @@ final class AppModel {
     }
 
     private func reconcile(parentSubtrees: [[String]]) {
+        guard !isScanning, case .loaded = scanState else { return }
         for candidate in parentSubtrees {
             enqueueReconcileParent(candidate)
         }
         guard reconcileTask == nil else { return }
+        let generation = treeGeneration
         isReconciling = true
         updateWindowSubtitle()
         reconcileTask = Task { [weak self] in
             guard let self else { return }
-            while !pendingReconcileParents.isEmpty {
+            while !Task.isCancelled && !pendingReconcileParents.isEmpty {
+                guard generation == treeGeneration else { break }
                 let batch = pendingReconcileParents
                 pendingReconcileParents = []
-                await runReconcilePass(parents: batch)
+                await runReconcilePass(parents: batch, generation: generation)
             }
-            reconcileTask = nil
-            isReconciling = false
-            updateWindowSubtitle()
+            if !Task.isCancelled && generation == treeGeneration {
+                reconcileTask = nil
+                isReconciling = false
+                updateWindowSubtitle()
+            }
         }
     }
 
@@ -1111,12 +1279,12 @@ final class AppModel {
         pendingReconcileParents.append(candidate)
     }
 
-    private func runReconcilePass(parents: [[String]]) async {
-        let generation = treeGeneration
+    private func runReconcilePass(parents: [[String]], generation: Int) async {
+        let revisionAtStart = treeRevision
         let root = scanRoot
-        guard case .loaded(let initialLoaded) = scanState, initialLoaded.rootPath == root else {
-            return
-        }
+        guard !Task.isCancelled, generation == treeGeneration,
+            case .loaded(let initialLoaded) = scanState, initialLoaded.rootPath == root
+        else { return }
 
         let started = ContinuousClock.now
         let subtreeScanner = VolumeScanner(options: makeScanOptions())
@@ -1130,11 +1298,17 @@ final class AppModel {
             targets = parents
         }
 
-        var updatedRoot = initialLoaded.root
-        var anySucceeded = false
+        var scannedSubtrees: [(resolved: [String], node: FileNode)] = []
 
         for target in targets {
-            guard generation == treeGeneration, root == scanRoot else { return }
+            guard !Task.isCancelled, generation == treeGeneration, root == scanRoot else { return }
+            if treeRevision != revisionAtStart {
+                // Another delete or undo mutated the tree while this pass was awaiting; drop
+                // this stale pass and re-enqueue its targets so the next pass grafts cleanly
+                // onto the latest tree.
+                for remaining in targets { enqueueReconcileParent(remaining) }
+                return
+            }
 
             // Walk upward if the target parent itself was removed on disk.
             var resolved = target
@@ -1145,33 +1319,71 @@ final class AppModel {
             }
 
             let targetPath = resolved.isEmpty ? root : path(joining: resolved)
-            guard let subtreeResult = try? await subtreeScanner.scan(path: targetPath, onProgress: { _ in }),
-                generation == treeGeneration, root == scanRoot
+            guard
+                let subtreeResult = try? await subtreeScanner.scan(
+                    path: targetPath, onProgress: { _ in }),
+                !Task.isCancelled, generation == treeGeneration, root == scanRoot
             else { continue }
 
-            if resolved.isEmpty {
-                updatedRoot = subtreeResult.root
-                anySucceeded = true
+            if treeRevision != revisionAtStart {
+                for remaining in targets { enqueueReconcileParent(remaining) }
+                return
+            }
+
+            scannedSubtrees.append((resolved: resolved, node: subtreeResult.root))
+        }
+
+        guard !scannedSubtrees.isEmpty, !Task.isCancelled,
+            generation == treeGeneration, root == scanRoot
+        else { return }
+
+        if treeRevision != revisionAtStart {
+            for remaining in targets { enqueueReconcileParent(remaining) }
+            return
+        }
+
+        // Apply every graft to the CURRENT loaded root rather than a snapshot captured
+        // before the awaits.
+        guard case .loaded(let currentLoaded) = scanState, currentLoaded.rootPath == root else {
+            return
+        }
+
+        var updatedRoot = currentLoaded.root
+        var anyGrafted = false
+        for entry in scannedSubtrees {
+            if entry.resolved.isEmpty {
+                updatedRoot = entry.node
+                anyGrafted = true
             } else if let grafted = updatedRoot.replacingDescendant(
-                at: resolved, with: subtreeResult.root)
+                at: entry.resolved, with: entry.node)
             {
                 updatedRoot = grafted
-                anySucceeded = true
+                anyGrafted = true
+            } else if let inserted = updatedRoot.insertingDescendant(
+                entry.node, at: entry.resolved)
+            {
+                // Handles a newly-populated `.Trash` that was absent in the prior tree.
+                updatedRoot = inserted
+                anyGrafted = true
             }
         }
 
-        guard anySucceeded, generation == treeGeneration, root == scanRoot else { return }
+        guard anyGrafted else { return }
 
         let reconciledResult = ScanResult(
             root: updatedRoot,
-            rootPath: initialLoaded.rootPath,
-            duration: initialLoaded.duration,
+            rootPath: currentLoaded.rootPath,
+            duration: currentLoaded.duration,
             inaccessibleCount: updatedRoot.inaccessibleCount,
-            deduplicatedBytes: initialLoaded.deduplicatedBytes
+            deduplicatedBytes: currentLoaded.deduplicatedBytes
         )
 
         let analyzed = await Self.analyzeOffMain(reconciledResult)
-        guard generation == treeGeneration, root == scanRoot else { return }
+        guard !Task.isCancelled, generation == treeGeneration, root == scanRoot else { return }
+        if treeRevision != revisionAtStart {
+            for remaining in targets { enqueueReconcileParent(remaining) }
+            return
+        }
 
         let ms = Self.elapsedMilliseconds(since: started)
         Self.perfLog.info(
@@ -1180,10 +1392,11 @@ final class AppModel {
 
         let components = rootComponents
         previousLoadedResult = reconciledResult
+        previousRecommendations = analyzed
+        previousHasRecommendations = true
         scanState = .loaded(reconciledResult)
         drillPath = [updatedRoot] + (updatedRoot.chain(to: components) ?? [])
         topLevelLocations = updatedRoot.children.filter(\.isDirectory)
-        cachedAt = nil
         selectedSegment = nil
         hoveredSegment = nil
         rebuildSegments()

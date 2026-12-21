@@ -57,12 +57,12 @@ struct SunburstView: View {
                 .overlay {
                     ClickCatcher(
                         onClick: { location, count in
+                            guard !model.isProvisional, !model.isScanning else { return }
                             let hit = segment(
                                 at: location, center: center,
                                 innerRadius: innerRadius, ringWidth: ringWidth)
                             if count >= 2 {
-                                guard !model.isProvisional,
-                                    let hit, hit.node.isDirectory, !hit.node.children.isEmpty
+                                guard let hit, hit.node.isDirectory, !hit.node.children.isEmpty
                                 else { return }
                                 withAnimation(
                                     reduceMotion
@@ -80,6 +80,7 @@ struct SunburstView: View {
                             }
                         },
                         onRightClick: { location in
+                            guard !model.isProvisional, !model.isScanning else { return }
                             // Select what was right-clicked so the menu and the inspector
                             // agree about the target.
                             if let hit = segment(
@@ -116,7 +117,9 @@ struct SunburstView: View {
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
             .contextMenu {
-                if let segment = model.hoveredSegment ?? model.selectedSegment {
+                if !model.isProvisional, !model.isScanning,
+                    let segment = model.hoveredSegment ?? model.selectedSegment
+                {
                     Button("Reveal in Finder") { model.revealInFinder(segment) }
                     Button("Copy Path") { model.copyPath(segment) }
                     Divider()
@@ -126,7 +129,9 @@ struct SunburstView: View {
                     // Aggregates stand for many files at once and provisional scan data is
                     // incomplete — destructive actions stay disabled for both.
                     .disabled(
-                        segment.node.kind == .aggregate || !model.canPerformDestructiveActions)
+                        segment.node.kind == .aggregate
+                            || segment.components.isEmpty
+                            || !model.canPerformDestructiveActions)
                 }
             }
             // The chart is a single accessibility element with a readable summary. Exposing
@@ -137,16 +142,21 @@ struct SunburstView: View {
             // The hub's own label is swallowed by the element above, so its action is
             // republished here — otherwise selecting the charted folder would be reachable
             // by pointer only.
-            .accessibilityAction(named: "Select this folder") { model.selectCurrentRoot() }
+            .accessibilityAction(named: "Select this folder") {
+                if !model.isProvisional, !model.isScanning {
+                    model.selectCurrentRoot()
+                }
+            }
         }
     }
 
     private var accessibilitySummary: String {
         guard let root = model.displayedRoot else { return "Storage chart, no data" }
+        let rootName = model.displayName(of: root) ?? root.name
         let top = root.children.prefix(5)
             .map { "\($0.name), \($0.size.formattedBytes)" }
             .joined(separator: "; ")
-        return "Storage chart for \(root.name), \(root.size.formattedBytes). Largest items: \(top)"
+        return "Storage chart for \(rootName), \(root.size.formattedBytes). Largest items: \(top)"
     }
 
     private func segment(
@@ -201,7 +211,9 @@ struct SunburstView: View {
     @ViewBuilder
     private func hub(radius: CGFloat) -> some View {
         let root = model.displayedRoot
+        let rootDisplayName = model.displayName(of: root)
         let focus = hubFocus
+        let isInteractive = !model.isProvisional && !model.isScanning
         let isSelected = model.selectedSegment?.id == -1
         VStack(spacing: 2) {
             // The figure and the label have to describe the same thing. The size was always
@@ -222,7 +234,7 @@ struct SunburstView: View {
             // now — selecting the folder being charted — has no other entry point, so the
             // hint replaces the caption while the pointer is on it rather than waiting for a
             // tooltip.
-            if hubHovered, root != nil {
+            if hubHovered, root != nil, isInteractive {
                 // Text alone, no glyph. A `Label` centres the icon and the text *together*,
                 // which pushed the words about half a glyph-width right of the size and name
                 // stacked above them — three lines in a circle, and the middle one visibly
@@ -248,12 +260,12 @@ struct SunburstView: View {
         // light touch is enough to tie the readout to the wedge the pointer is on. Heavier
         // than this and it stops reading as glass and starts reading as coloured plastic,
         // and Apple's warning applies: when everything is tinted, nothing stands out.
-        .floatingGlass(in: Circle(), tint: hubTint.opacity(0.18), interactive: true)
+        .floatingGlass(in: Circle(), tint: hubTint.opacity(0.18), interactive: isInteractive)
         .glassEffectID("hub", in: namespace)
         // A hair larger under the pointer, so the shape itself answers "is this clickable?"
         // before the label does. Small enough that the ring beneath the hub's overhang does
         // not visibly shift.
-        .scaleEffect(hubHovered ? 1.02 : 1)
+        .scaleEffect(hubHovered && isInteractive ? 1.02 : 1)
         .animation(
             reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.85),
             value: hubHovered)
@@ -262,6 +274,13 @@ struct SunburstView: View {
         // ring that now passes underneath it.
         .contentShape(Circle().scale(1 / hubOverlap))
         .onHover { inside in
+            guard isInteractive else {
+                if hubHovered {
+                    hubHovered = false
+                    NSCursor.arrow.set()
+                }
+                return
+            }
             hubHovered = inside
             // The pointer is the other half of the affordance, and it is the half that
             // works before the user has read anything.
@@ -272,6 +291,7 @@ struct SunburstView: View {
             }
         }
         .onTapGesture {
+            guard isInteractive else { return }
             // Selects the folder the chart is centred on — the one thing on screen that has
             // no wedge to click. Stepping back out used to live here, which made the hub the
             // only control whose click undid the gesture that reached it; the breadcrumb
@@ -281,10 +301,15 @@ struct SunburstView: View {
             }
         }
         .help(
-            root.map { "Select \($0.name) — shows its details in the inspector" }
-                ?? "Select this folder")
-        .accessibilityAddTraits(.isButton)
-        .accessibilityLabel(root.map { "Select \($0.name)" } ?? "Select this folder")
+            isInteractive
+                ? (rootDisplayName.map { "Select \($0) — shows its details in the inspector" }
+                    ?? "Select this folder")
+                : (rootDisplayName.map { "Scanning \($0)…" } ?? "Scanning…"))
+        .accessibilityAddTraits(isInteractive ? .isButton : [])
+        .accessibilityLabel(
+            isInteractive
+                ? (rootDisplayName.map { "Select \($0)" } ?? "Select this folder")
+                : (rootDisplayName.map { "Scanning \($0)" } ?? "Scanning"))
     }
 }
 

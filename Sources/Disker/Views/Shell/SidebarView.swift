@@ -28,11 +28,21 @@ struct SidebarView: View {
             if !topLevelLocations.isEmpty {
                 Section("Locations") {
                     ForEach(topLevelLocations, id: \.name) { location in
-                        row(
-                            title: location.name, symbol: location.symbol,
-                            trailing: location.size.formattedBytes
-                        )
-                        .tag(AppModel.Section.location(location.name))
+                        if model.isScanning {
+                            // Provisional rows show live totals during a scan without being
+                            // selectable or actionable until the full tree is built.
+                            row(
+                                title: location.name, symbol: location.symbol,
+                                trailing: location.size.formattedBytes
+                            )
+                            .disabled(true)
+                        } else {
+                            row(
+                                title: location.name, symbol: location.symbol,
+                                trailing: location.size.formattedBytes
+                            )
+                            .tag(AppModel.Section.location(location.name))
+                        }
                     }
                 }
             }
@@ -144,9 +154,7 @@ struct SidebarView: View {
     }
 
     private var topLevelLocations: [Location] {
-        guard case .loaded(let result) = model.scanState else { return [] }
-        return result.root.children
-            .filter { $0.isDirectory }
+        model.topLevelLocations
             .prefix(8)
             .map { node in
                 Location(name: node.name, symbol: symbol(for: node.name), size: node.size)

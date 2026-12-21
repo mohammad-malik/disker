@@ -130,7 +130,7 @@ struct DetailView: View {
             } actions: {
                 Button("Try Again") { Task { await model.scan() } }
             }
-        case .loaded, .idle:
+        case .loaded:
             // Full bleed. An earlier version reserved space above and below for the floating
             // controls, which meant the chart never actually passed beneath them — so the
             // glass had a flat pane to lens and looked like a dark card. Content running
@@ -138,6 +138,20 @@ struct DetailView: View {
             // the pane edges, not so much that it stops reaching under the controls.
             SunburstView(model: model, namespace: glassNamespace)
                 .padding(26)
+        case .idle:
+            ContentUnavailableView {
+                Label(
+                    model.lastScanWasCancelled ? "Scan stopped" : "No scan yet",
+                    systemImage: model.lastScanWasCancelled ? "stop.circle" : "chart.pie")
+            } description: {
+                Text(
+                    model.lastScanWasCancelled
+                        ? "The scan was stopped before \(model.volumeDisplayName) finished analyzing."
+                        : "Scan \(model.volumeDisplayName) to see what is using space.")
+            } actions: {
+                Button("Scan") { Task { await model.scan() } }
+                    .buttonStyle(.borderedProminent)
+            }
         }
     }
 
@@ -161,11 +175,14 @@ struct DetailView: View {
         VStack(spacing: 12) {
             ProgressView()
                 .controlSize(.large)
-            Text(progress.map { "Scanning · \($0.filesScanned.formatted()) files" } ?? "Starting…")
+            Text(
+                progress.map {
+                    "Scanning \(model.volumeDisplayName) · \($0.filesScanned.formatted()) files"
+                } ?? "Scanning \(model.volumeDisplayName)…")
                 .font(.headline)
                 .monospacedDigit()
             if let progress {
-                Text(progress.currentPath)
+                Text(model.displayScanPath(progress.currentPath))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
