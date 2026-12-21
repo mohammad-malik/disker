@@ -133,13 +133,17 @@ extension FileNode {
         var aggSize: UInt64 = foldedSize
         var aggCount = foldedCount
 
-        // Directories are always retained: they carry the structure the chart is drawn from.
+        // Directories and `.uproject` markers are always retained: directories carry the
+        // chart hierarchy, and `.uproject` files are required for Unreal Engine project
+        // detection even when smaller than `smallFileThreshold`.
         var retained: [FileNode] = []
         retained.reserveCapacity(min(rawChildren.count, options.maxChildrenPerDirectory) + 1)
         for child in rawChildren {
             totalSize &+= child.size
             totalFiles += child.fileCount
-            if child.isDirectory || child.size >= options.smallFileThreshold {
+            if child.isDirectory || child.size >= options.smallFileThreshold
+                || Self.isRetainedMarker(child)
+            {
                 retained.append(child)
             } else {
                 aggSize &+= child.size
@@ -152,11 +156,20 @@ extension FileNode {
         }
 
         if retained.count > options.maxChildrenPerDirectory {
+            var keptOverflowMarkers: [FileNode] = []
             for idx in options.maxChildrenPerDirectory..<retained.count {
-                aggSize &+= retained[idx].size
-                aggCount += retained[idx].fileCount
+                let overflow = retained[idx]
+                if Self.isRetainedMarker(overflow) {
+                    keptOverflowMarkers.append(overflow)
+                } else {
+                    aggSize &+= overflow.size
+                    aggCount += overflow.fileCount
+                }
             }
             retained.removeSubrange(options.maxChildrenPerDirectory...)
+            if !keptOverflowMarkers.isEmpty {
+                retained.append(contentsOf: keptOverflowMarkers)
+            }
         }
 
         if aggCount > 0 {
@@ -183,5 +196,9 @@ extension FileNode {
             fileCount: totalFiles,
             accessTime: accessTime
         )
+    }
+
+    private static func isRetainedMarker(_ node: FileNode) -> Bool {
+        node.kind == .file && node.name.hasSuffix(".uproject")
     }
 }

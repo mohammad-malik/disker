@@ -298,10 +298,29 @@ public enum RecommendationEngine {
     public static let minimumDirectoryRecommendationSize: UInt64 = 1_000_000  // 1 MB
 
     /// Build artefacts and caches that any competent toolchain will recreate.
+    ///
+    /// Matched on exact directory name, and never descended into — the interesting unit is
+    /// "this node_modules is 400 MB", not the twelve thousand files inside it.
     private static let regenerableDirectories: Set<String> = [
         "node_modules", "DerivedData", ".build", "__pycache__", ".venv", "venv",
         ".gradle", ".next", ".nuxt", "Pods", ".tox", ".pytest_cache", ".mypy_cache",
         "target",  // Rust and Maven
+    ]
+
+    /// Direct children of `Library/Developer/Xcode` that Xcode rebuilds or re-downloads on
+    /// demand.
+    ///
+    /// Strict allowlist on purpose: `Archives` holds signed release builds and dSYMs you
+    /// cannot recreate, and `UserData` holds custom key bindings, themes, code snippets and
+    /// breakpoints. Never match unknown children under `Library/Developer/Xcode`.
+    private static let regenerableXcodeDirectories: Set<String> = [
+        "DerivedData",
+        "iOS DeviceSupport",
+        "watchOS DeviceSupport",
+        "tvOS DeviceSupport",
+        "visionOS DeviceSupport",
+        "Products",
+        "Caches",
     ]
 
     /// Rules requiring sibling or interior project markers before a generic directory name
@@ -368,6 +387,12 @@ public enum RecommendationEngine {
     ]
 
     /// Directory suffixes that mark a macOS bundle.
+    ///
+    /// Recommendations never descend into these. Electron and similar frameworks ship a real
+    /// `node_modules` inside `Contents/Resources`, and it matched the build-artifact rule
+    /// exactly — so the list offered to delete the internals of installed applications, which
+    /// would break them. Nothing inside a bundle is a build artifact from the user's point of
+    /// view; it is part of the shipped program.
     private static let bundleExtensions: Set<String> = [
         "app", "framework", "bundle", "appex", "xpc", "plugin", "kext",
         "prefPane", "qlgenerator", "component", "systemextension", "dext",
@@ -411,7 +436,21 @@ public enum RecommendationEngine {
         let normalizedRootBase = SafetyPolicy.normalized(result.rootPath)
         let normRoot = normalizedRootBase == "/" ? "" : normalizedRootBase
 
+        // If the scan root itself (or any ancestor of it) is already excluded, nothing beneath
+        // it may be recommended — checking once up front keeps top-down `checkAncestors: false`
+        // sound even when `result.rootPath` is not `/`.
+        if !normRoot.isEmpty, policy.isExcludedOrHasExcludedAncestor(normRoot) {
+            return []
+        }
+
         /// The only way onto `found`.
+        ///
+        /// Every rule routes through here, so the protections hold for rules nobody has
+        /// written yet. Before this existed the file branch appended straight to the array
+        /// and consulted no policy at all: a large stale file inside a directory that merely
+        /// *contains* protected content was offered, and files under an excluded directory
+        /// were spared only because traversal happened to stop above them. Protection by
+        /// accident is not protection.
         func emit(_ recommendation: Recommendation) {
             let normPath = SafetyPolicy.normalized(recommendation.path)
             guard !policy.isExcludedNormalized(normPath),
@@ -432,18 +471,30 @@ public enum RecommendationEngine {
             normalizedPath: String
         ) {
             if node.isDirectory {
-                // Stop at bundle boundaries.
+                // Stop at bundle boundaries. Everything below belongs to an installed
+                // application, not to the user's projects, and removing any of it breaks
+                // the app rather than reclaiming build output.
+                //
+                // `bundleRules` is the single exception, and it is the only code in the app
+                // that ever sees inside a bundle. The `return` below it is load-bearing: the
+                // walk never recurses past this point, so `classifyDirectory`, the sibling
+                // hook, the stale-file rule and every rule written after this one remain
+                // structurally unable to reach a bundle's interior. Adding a rule cannot open
+                // that door by accident — it has to be typed into the switch inside
+                // `bundleRules`, which a test pins.
                 if isBundle(node.name) {
                     bundleRules(node, path: path).forEach(emit)
                     return
                 }
 
-                // Installed software, system volumes, and anything the user protected.
-                // Top-down walk stops at the first excluded directory, so ancestors have
-                // already been checked (`checkAncestors: false`).
+                // Installed software, system volumes, and anything the user told Mole to
+                // protect. Descending is pointless too — nothing beneath a global install
+                // root is build output. Top-down walk stops at the first excluded directory,
+                // so ancestors have already been checked (`checkAncestors: false`).
                 if policy.isExcludedNormalized(normalizedPath, checkAncestors: false) { return }
 
-                // Holds something protected, so it cannot be offered as a whole — keep walking.
+                // Holds something protected, so it cannot be offered as a whole — but keep
+                // walking, since unprotected artifacts may still sit inside it.
                 if policy.containsProtectedContentNormalized(normalizedPath) {
                     for child in node.children {
                         let childPath = path + "/" + child.name
@@ -457,7 +508,11 @@ public enum RecommendationEngine {
                     return
                 }
 
-                // Sibling-set rules run before single-node rules.
+                // Rules that read a whole set of siblings and keep some of them. Runs before
+                // the single-node rules because it decides which children are still worth
+                // visiting: `claimed` names the ones it has spoken for, and the walk skips
+                // exactly those rather than stopping, since Arc's snapshots sit in a directory
+                // full of things the walker still has to see.
                 let siblings = classifySiblingSets(
                     in: node, components: components, path: path, now: now)
                 if !siblings.matches.isEmpty {
@@ -480,6 +535,8 @@ public enum RecommendationEngine {
                     node, parent: parent, parentPath: parentPath,
                     components: components, path: path, now: now)
                 {
+                    // Regenerable, but removing it breaks a working tool until it can
+                    // re-download. That is not what "safe" should promise.
                     if policy.isToolRuntimeNormalized(normalizedPath), match.tier == .safe {
                         match = match.reclassified(
                             as: .review,
@@ -487,6 +544,8 @@ public enum RecommendationEngine {
                                 + "but the tool stops working until it does.")
                     }
                     emit(match)
+                    // Do not descend: the directory is the actionable unit, and its contents
+                    // would otherwise generate hundreds of redundant suggestions.
                     return
                 }
 
@@ -524,6 +583,22 @@ public enum RecommendationEngine {
     }
 
     /// The only rules permitted inside a bundle.
+    ///
+    /// Two editing applications keep enormous regenerable caches inside their document
+    /// packages, and refusing to look makes Disker useless to the users with the worst disk
+    /// problems: a Final Cut library's render files run to hundreds of gigabytes. The risk is
+    /// equally plain, because one directory over sits `Original Media`, which for a library
+    /// imported with copy is frequently the only copy of the footage that exists.
+    ///
+    /// So this matches exact names at a fixed depth and never recurses. There is no name list
+    /// shared with the generic rules, no fall-through, and no traversal: the only way for
+    /// anything else inside a bundle to be suggested is for somebody to type its name here.
+    ///
+    /// Both are `review` rather than `safe`. Regenerating them costs no data, which reads like
+    /// the definition of safe, but re-rendering a large library takes hours or days, and the
+    /// engine already demotes regenerable-but-disruptive elsewhere for exactly that reason.
+    /// Trashing files inside a library the app currently has open can also corrupt it, which
+    /// the detail says out loud since Disker cannot tell whether the app is running.
     static func bundleRules(_ node: FileNode, path: String) -> [Recommendation] {
         guard let dot = node.name.utf8.lastIndex(of: UInt8(ascii: ".")) else { return [] }
         let ext = node.name[node.name.utf8.index(after: dot)...]
@@ -896,6 +971,29 @@ public enum RecommendationEngine {
             return match
         }
 
+        // Xcode's regenerable caches and device symbols under Library/Developer/Xcode.
+        // Checked against a strict allowlist before generic directory rules so DerivedData
+        // gets Xcode-specific copy, while irreplaceable siblings such as Archives and
+        // UserData (and any unknown future Xcode directory) are never offered.
+        let count = components.count
+        if count >= 4,
+            components[count - 4] == "Library",
+            components[count - 3] == "Developer",
+            components[count - 2] == "Xcode"
+        {
+            let leaf = components[count - 1]
+            guard regenerableXcodeDirectories.contains(leaf),
+                node.size >= minimumDirectoryRecommendationSize
+            else { return nil }
+            return Recommendation(
+                title: "Xcode \(leaf)",
+                detail: "Xcode build data, device symbols, and caches that Xcode rebuilds or "
+                    + "re-downloads on demand.",
+                path: path, size: node.size, tier: .safe,
+                symbolName: "wrench.and.screwdriver.fill",
+                family: .directory(named: leaf))
+        }
+
         if let name = components.last, regenerableDirectories.contains(name) {
             guard node.size >= minimumDirectoryRecommendationSize else { return nil }
             if let rule = markerRules[name],
@@ -922,23 +1020,6 @@ public enum RecommendationEngine {
                 detail: detail,
                 path: path, size: node.size, tier: tier, symbolName: "hammer.fill",
                 family: .directory(named: name))
-        }
-
-        // Xcode's caches under Library/Developer/Xcode.
-        let count = components.count
-        if count >= 4,
-            components[count - 4] == "Library",
-            components[count - 3] == "Developer",
-            components[count - 2] == "Xcode"
-        {
-            guard node.size >= minimumDirectoryRecommendationSize else { return nil }
-            let leaf = components[count - 1]
-            return Recommendation(
-                title: "Xcode \(leaf)",
-                detail: "Derived data and archives are rebuilt on demand.",
-                path: path, size: node.size, tier: .safe,
-                symbolName: "wrench.and.screwdriver.fill",
-                family: .directory(named: leaf))
         }
 
         return nil
@@ -1053,6 +1134,14 @@ public enum RecommendationEngine {
         String(name.dropLast(suffix.count))
     }
 
+    /// Chromium's compiled-JavaScript, GPU and shader caches, which live in each app's own
+    /// profile rather than in `~/Library/Caches`.
+    ///
+    /// The dangerous part is what sits beside them. `Local Storage`, `IndexedDB`,
+    /// `Local Extension Settings` and `Service Worker/Database` are all substantial and all
+    /// hold real state, so a rule that reaches one directory too far logs the user out of
+    /// everything. Hence exact names, and `Cache_Data` matched only inside `Cache` rather than
+    /// `Cache` itself.
     private static func browserProfileCaches(
         _ node: FileNode, components: [String], path: String
     ) -> Recommendation? {
@@ -1102,6 +1191,9 @@ public enum RecommendationEngine {
         let age = node.accessTime.map { now.timeIntervalSince($0) }
         let threshold = isDownload ? downloadStaleInterval : staleInterval
 
+        // Access time is unreliable — volumes mounted `noatime` never update it, and some
+        // backup tools touch every file. So an unknown or recent date is never treated as
+        // evidence for deletion; only a confidently old one produces a suggestion.
         guard let age, age > threshold else { return nil }
 
         let months = Int(age / (30 * 24 * 3600))

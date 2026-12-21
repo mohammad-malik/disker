@@ -318,6 +318,70 @@ struct RecommendationTests {
                 home: home
             ) == "/Users/alex2/proj")
     }
+
+    @Test("Xcode rule offers only allowlisted regenerable directories")
+    func xcodeOffersOnlyAllowlistedChildren() {
+        let xcodeChildren = [
+            directory("DerivedData", [file("build.o", 50_000_000)]),
+            directory("iOS DeviceSupport", [file("symbols", 40_000_000)]),
+            directory("watchOS DeviceSupport", [file("symbols", 30_000_000)]),
+            directory("tvOS DeviceSupport", [file("symbols", 20_000_000)]),
+            directory("visionOS DeviceSupport", [file("symbols", 25_000_000)]),
+            directory("Products", [file("bundle", 15_000_000)]),
+            directory("Caches", [file("cache.db", 10_000_000)]),
+        ]
+        let tree = directory(
+            "Users",
+            [
+                directory(
+                    "alex",
+                    [
+                        directory(
+                            "Library",
+                            [directory("Developer", [directory("Xcode", xcodeChildren)])])
+                    ])
+            ])
+
+        let found = RecommendationEngine.analyze(
+            result: result(root: directory("root", [tree]), path: "/"),
+            policy: SafetyPolicy(home: "/Users/alex"))
+
+        let names = Set(found.map { ($0.path as NSString).lastPathComponent })
+        #expect(
+            names == [
+                "DerivedData", "iOS DeviceSupport", "watchOS DeviceSupport",
+                "tvOS DeviceSupport", "visionOS DeviceSupport", "Products", "Caches",
+            ])
+        #expect(found.allSatisfy { $0.tier == .safe })
+    }
+
+    @Test("Xcode Archives, UserData, and unknown directories are never recommended")
+    func xcodeNeverOffersArchivesUserDataOrUnknown() {
+        let irreplaceable = [
+            directory("Archives", [file("Release.xcarchive.bin", 400_000_000)]),
+            directory("UserData", [file("KeyBindings.bin", 200_000_000)]),
+            directory("Templates", [file("Custom.bin", 150_000_000)]),
+            directory("Snapshots", [file("snap.bin", 120_000_000)]),
+            directory("UnknownFutureDir", [file("data.bin", 300_000_000)]),
+        ]
+        let tree = directory(
+            "Users",
+            [
+                directory(
+                    "alex",
+                    [
+                        directory(
+                            "Library",
+                            [directory("Developer", [directory("Xcode", irreplaceable)])])
+                    ])
+            ])
+
+        let found = RecommendationEngine.analyze(
+            result: result(root: directory("root", [tree]), path: "/"),
+            policy: SafetyPolicy(home: "/Users/alex"))
+
+        #expect(found.isEmpty)
+    }
 }
 
 @Suite("Trash service")

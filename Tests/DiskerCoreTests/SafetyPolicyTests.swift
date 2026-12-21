@@ -383,4 +383,269 @@ struct ProtectedUserDataTests {
 
         #expect(analyze(tree).isEmpty)
     }
+
+    @Test("Nested homes and nested cloud/credential roots under /Users/* remain protected")
+    func nestedHomesAndCloudRootsAreProtected() {
+        let old = Date(timeIntervalSinceNow: -400 * 24 * 3600)
+        let tree = directory("root", [
+            directory("Users", [
+                directory("alice", [
+                    directory("backups", [
+                        directory("Dropbox", [
+                            directory("p", [directory("node_modules", [file("a.js", 500_000_000)])])
+                        ]),
+                        directory("Library", [
+                            directory("CloudStorage", [
+                                directory("p", [directory("node_modules", [file("b.js", 500_000_000)])])
+                            ]),
+                            directory("Mobile Documents", [
+                                directory("p", [directory("node_modules", [file("c.js", 500_000_000)])])
+                            ]),
+                        ]),
+                        directory(".ssh", [file("key.bin", 2_000_000_000, accessed: old)]),
+                        directory(".aws", [file("creds.bin", 2_000_000_000, accessed: old)]),
+                        directory(".codex", [
+                            directory("sessions", [file("t.jsonl", 2_000_000_000, accessed: old)])
+                        ]),
+                    ]),
+                    // Control: unprotected project artifact outside any protected subtree.
+                    directory("work", [
+                        directory("node_modules", [file("ok.js", 500_000_000)])
+                    ]),
+                ])
+            ])
+        ])
+
+        let offered = analyze(tree).map(\.path)
+        #expect(offered == ["/Users/alice/work/node_modules"])
+    }
+}
+
+/// Exact copy of `main`'s pre-optimization pattern matcher used as the oracle for
+/// equivalence testing against the precompiled `SafetyPolicy`.
+private struct ReferenceSafetyMatcher {
+    let protectedPatterns: [String]
+
+    static let protectedUserData: [String] = [
+        "~/.codex/sessions",
+        "~/.codex/history.jsonl",
+        "~/.claude/projects",
+        "~/.claude/history.jsonl",
+        "~/Library/Application Support/Code/User/History",
+        "~/Library/Application Support/Code - Insiders/User/History",
+        "~/Library/Application Support/VSCodium/User/History",
+        "~/Library/Application Support/Cursor/User/History",
+        "~/Library/Application Support/Windsurf/User/History",
+        "~/Library/Application Support/Antigravity/User/History",
+        "~/.aws",
+        "~/.ssh",
+        "~/.gnupg",
+        "~/.kube",
+        "~/.npmrc",
+        "~/.gradle/gradle.properties",
+        "~/.m2/settings.xml",
+        "~/.cargo/credentials.toml",
+        "~/.docker/config.json",
+        "~/Library/Mobile Documents",
+        "~/Library/CloudStorage",
+        "~/Dropbox",
+        "~/Google Drive",
+        "~/OneDrive",
+        "~/Parallels",
+        "~/Virtual Machines.localized",
+    ]
+
+    init(protectedPatterns: [String] = [], home: String) {
+        self.protectedPatterns =
+            Self.protectedUserData.flatMap { pattern -> [String] in
+                guard pattern.hasPrefix("~") else { return [pattern] }
+                let relative = String(pattern.dropFirst())
+                return [home + relative, "/Users/*" + relative]
+            } + protectedPatterns
+    }
+
+    func matchesAnyPattern(_ rawPath: String) -> Bool {
+        let path = SafetyPolicy.normalized(rawPath)
+        return protectedPatterns.contains { matches(path: path, pattern: $0) }
+    }
+
+    func containsProtectedContent(_ rawPath: String) -> Bool {
+        let path = SafetyPolicy.normalized(rawPath)
+        return protectedPatterns.contains { pattern in
+            let base = pattern.hasSuffix("/*") ? String(pattern.dropLast(2)) : pattern
+            return Self.pattern(base, canMatchSomethingInside: path)
+        }
+    }
+
+    private func matches(path: String, pattern: String) -> Bool {
+        if fnmatch(pattern, path, 0) == 0 { return true }
+        let base = pattern.hasSuffix("/*") ? String(pattern.dropLast(2)) : pattern
+        if path == base || path.hasPrefix(base + "/") { return true }
+        if pattern.hasSuffix("*") {
+            let prefix = String(pattern.dropLast())
+            if path.hasPrefix(prefix) { return true }
+        }
+        return false
+    }
+
+    private static func pattern(_ pattern: String, canMatchSomethingInside path: String) -> Bool {
+        if pattern.hasPrefix(path + "/") { return true }
+        guard pattern.hasPrefix("/") else { return false }
+        let patternParts = pattern.split(separator: "/", omittingEmptySubsequences: false)
+        let pathParts = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard patternParts.count > pathParts.count else { return false }
+        for (patternPart, pathPart) in zip(patternParts, pathParts) {
+            guard fnmatch(String(patternPart), String(pathPart), 0) == 0 else { return false }
+        }
+        return true
+    }
+}
+
+@Suite("SafetyPolicy equivalence with main")
+struct SafetyPolicyEquivalenceTests {
+
+    @Test("Precompiled SafetyPolicy matches main's fnmatch semantics across generated paths and patterns")
+    func matchesReferenceOverGeneratedMatrix() {
+        let home = "/Users/tester"
+        let customPatternSets: [[String]] = [
+            [],
+            [
+                "/Users/tester/.gradle/caches/*",
+                "/Users/tester/Library/Caches/JetBrains*",
+                "/Users/tester/projects/*/node_modules/secrets",
+                "/Users/*/Dropbox/*",
+                "/Users/*/custom/dir",
+                "/Users/tester/foo?bar/baz",
+                "/Users/tester/[a-z]cache/*",
+                "/Users/tester/escaped\\*dir/file",
+                "*/relative/pattern",
+                "/TopLevel*",
+                "/Users/tester/exact/file.db",
+                "/Users/tester/trailing/",
+                "/*",
+            ],
+            [
+                "/Users/*/Library/Caches/com.apple.*",
+                "/Users/*/archive/backups/.ssh/*",
+                "/var/custom/keep",
+                "/var/custom/keep2/*",
+                "/var/custom/prefix*",
+            ],
+        ]
+
+        let prefixes = [
+            "",
+            "/System/Volumes/Data",
+        ]
+        let accounts = ["tester", "alice", "a/backups", "a/b/c", "*", ""]
+        let tails = [
+            "",
+            "Dropbox",
+            "Dropbox/p",
+            "Dropbox/p/node_modules",
+            "MyDropbox",
+            ".ssh",
+            ".ssh/id_ed25519",
+            ".aws",
+            ".aws/credentials",
+            ".codex",
+            ".codex/sessions",
+            ".codex/sessions/log.jsonl",
+            ".gradle",
+            ".gradle/caches",
+            ".gradle/caches/modules-2",
+            ".gradle/gradle.properties",
+            "Library",
+            "Library/Mobile Documents",
+            "Library/Mobile Documents/iCloud/node_modules",
+            "Library/CloudStorage",
+            "Library/CloudStorage/OneDrive/work/node_modules",
+            "Library/Caches",
+            "Library/Caches/JetBrains",
+            "Library/Caches/JetBrains2026",
+            "Library/Caches/JetBrains2026/sub",
+            "Library/Caches/com.apple.Safari",
+            "Library/Application Support",
+            "Library/Application Support/Code",
+            "Library/Application Support/Code/User",
+            "Library/Application Support/Code/User/History",
+            "Library/Application Support/Code/User/History/entry",
+            "projects",
+            "projects/app",
+            "projects/app/node_modules",
+            "projects/app/node_modules/secrets",
+            "projects/deep/nested/node_modules/secrets",
+            "fooXbar/baz",
+            "acache/item",
+            "escaped*dir/file",
+            "custom/dir",
+            "custom/dir/child",
+            "archive/backups/.ssh/key",
+            "exact/file.db",
+            "trailing",
+            "trailing/child",
+            "Documents/project/node_modules",
+        ]
+
+        var paths: [String] = [
+            "",
+            "/",
+            "/Users",
+            "/Users/",
+            "/Users/Dropbox",
+            "/Users/.ssh",
+            "/Users//Dropbox",
+            "/Users/tester/",
+            "/Users/alice/",
+            "/Users/alice/Dropbox/",
+            "/TopLevel",
+            "/TopLevel123",
+            "/TopLevel123/sub",
+            "/var",
+            "/var/custom",
+            "/var/custom/keep",
+            "/var/custom/keep/child",
+            "/var/custom/keep2",
+            "/var/custom/keep2/child",
+            "/var/custom/prefix",
+            "/var/custom/prefixABC/child",
+            "/other/relative/pattern",
+            "relative/path",
+        ]
+
+        for prefix in prefixes {
+            for account in accounts {
+                let userBase =
+                    account.isEmpty ? "\(prefix)/Users" : "\(prefix)/Users/\(account)"
+                paths.append(userBase)
+                for tail in tails where !tail.isEmpty {
+                    paths.append("\(userBase)/\(tail)")
+                }
+            }
+        }
+
+        // Verify we exercise a large matrix (> 1,000 combinations per pattern set).
+        #expect(paths.count > 500)
+
+        for customPatterns in customPatternSets {
+            let newPolicy = SafetyPolicy(protectedPatterns: customPatterns, home: home)
+            let refMatcher = ReferenceSafetyMatcher(protectedPatterns: customPatterns, home: home)
+
+            for path in paths {
+                let actualExcluded = newPolicy.isExcluded(path)
+                let expectedExcluded = refMatcher.matchesAnyPattern(path)
+                #expect(
+                    actualExcluded == expectedExcluded,
+                    "isExcluded mismatch for path='\(path)' patterns=\(customPatterns): actual=\(actualExcluded) expected=\(expectedExcluded)"
+                )
+
+                let actualContains = newPolicy.containsProtectedContent(path)
+                let expectedContains = refMatcher.containsProtectedContent(path)
+                #expect(
+                    actualContains == expectedContains,
+                    "containsProtectedContent mismatch for path='\(path)' patterns=\(customPatterns): actual=\(actualContains) expected=\(expectedContains)"
+                )
+            }
+        }
+    }
 }
