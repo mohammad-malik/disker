@@ -163,10 +163,18 @@ struct SunburstView: View {
         }
     }
 
-    /// How large the hub is drawn: a hair larger under the pointer, larger again under a press.
+    /// How large the hub's glass is drawn: larger under the pointer, larger again under a
+    /// press. Kept modest so the first ring beneath the overhang does not visibly shift.
     private func hubScale(_ isInteractive: Bool) -> CGFloat {
         guard isInteractive else { return 1 }
-        return hubPressed ? 1.06 : (hubHovered ? 1.02 : 1)
+        return hubPressed ? 1.07 : (hubHovered ? 1.04 : 1)
+    }
+
+    /// How large the hub's figures are drawn. They grow more than the glass, so the expansion
+    /// reads in the text itself rather than only in the rim.
+    private func hubTextScale(_ isInteractive: Bool) -> CGFloat {
+        guard isInteractive else { return 1 }
+        return hubPressed ? 1.18 : (hubHovered ? 1.12 : 1)
     }
 
     /// Which folder the rings describe. Names rather than node identity, so a rescan that
@@ -298,10 +306,11 @@ struct SunburstView: View {
         // Every line spans the hub's full width, so a change of text never changes a frame
         // and the column stays on the hub's centre while it animates.
         .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: chartKey)
+        // Grow the figures about the hub's centre, ahead of the glass, so the expansion reads
+        // in the text itself. Even pressed they stay well inside the rim.
+        .scaleEffect(hubTextScale(isInteractive))
         .padding(radius * 0.18)
         .frame(width: radius * 2, height: radius * 2)
-        // Grow the figures with the glass, about the hub's centre.
-        .scaleEffect(hubScale(isInteractive))
         // …and grow the glass by its frame, not by a scale effect. Inside a glass container a
         // scale effect enlarges the shape about its centre but leaves the content pinned to
         // the shape's top-left, so the text slid up and to the left without growing.
