@@ -43,8 +43,14 @@ struct CleanUpView: View {
         } message: { preview in
             Text(confirmationMessage(preview))
         }
+        // Clean in Terminal deletes as permanently as Clean here, so it gets the same
+        // destructive confirmation, not a softer one for leaving the app.
         .alert(handoffTitle, isPresented: $cleanUp.confirmingHandoff) {
-            Button("Open Terminal") { cleanUp.handOffToTerminal() }
+            Button(
+                cleanUp.operation.deletesPermanently && cleanUp.operation != .installer
+                    ? "Delete Permanently in Terminal" : "Open Terminal",
+                role: cleanUp.operation.deletesPermanently ? .destructive : nil
+            ) { cleanUp.handOffToTerminal() }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(handoffMessage)
@@ -72,7 +78,8 @@ struct CleanUpView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .fixedSize()
-            .disabled(cleanUp.isRunning)
+            // One preview or run at a time, so Stop always means the one on screen.
+            .disabled(cleanUp.isBusy)
 
             Spacer(minLength: 8)
 
@@ -86,7 +93,10 @@ struct CleanUpView: View {
             }
             .menuIndicator(.hidden)
             .fixedSize()
-            .help("Protected locations and project folders")
+            .disabled(cleanUp.isRunning)
+            .help(cleanUp.isRunning
+                ? "Mole's settings can't change while it runs"
+                : "Protected locations and project folders")
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
@@ -142,6 +152,14 @@ struct CleanUpView: View {
                         .toggleStyle(.checkbox)
                 }
 
+                if let notice = cleanUp.notice {
+                    Label(notice, systemImage: "arrow.counterclockwise")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 460)
+                }
+
                 Button {
                     cleanUp.preview()
                 } label: {
@@ -150,6 +168,7 @@ struct CleanUpView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .keyboardShortcut(.defaultAction)
+                .disabled(cleanUp.isBusy)
 
                 VStack(alignment: .leading, spacing: 8) {
                     HonestyNote(operation: operation)
@@ -213,6 +232,7 @@ struct CleanUpView: View {
         } actions: {
             Button("Try Again") { cleanUp.preview() }
                 .buttonStyle(.borderedProminent)
+                .disabled(cleanUp.isBusy)
             Button("Back") { cleanUp.reset() }
         }
     }
@@ -250,29 +270,38 @@ struct CleanUpView: View {
         "Delete Permanently"
     }
 
+    /// The same figure the Review header shows, from the same matcher.
     private func reviewedBytes(_ preview: MolePreview) -> UInt64 {
-        let protectedBytes = preview.paths
-            .filter { $0.coveredBy == nil && MoleConfigFile.matches(path: $0.path, entries: cleanUp.whitelist) }
-            .reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }
+        let protectedBytes = ReviewNodeBuilder.protectedBytes(in: preview, matcher: cleanUp.whitelistMatcher)
         let total = preview.reclaimableBytes
         return total > protectedBytes ? total - protectedBytes : 0
+    }
+
+    private func cleanWarnings(_ preview: MolePreview, inTerminal: Bool) -> [String] {
+        var lines: [String] = []
+        lines.append("Mole deletes these files permanently. They don't go to the Trash, and this can't be undone.")
+        // Said whether or not the Trash has anything in it now: Mole empties it by default,
+        // and anything trashed between this preview and the run goes with it.
+        if preview.notes.contains(where: { if case .emptiesTrash = $0 { return true } else { return false } }) {
+            lines.append("Mole also empties your Trash. Protect the Trash in the list if you want to keep it.")
+        } else if !cleanUp.isProtected(NSHomeDirectory() + "/.Trash") {
+            lines.append("Mole also empties the Trash by default. Protect it from Mole Settings to keep what's in it.")
+        }
+        if inTerminal {
+            lines.append("In Terminal, Mole can also clean system caches this preview didn't include. It asks for your administrator password first unless an administrator session is already active.")
+        } else if preview.notes.contains(.adminStepsSkipped) {
+            // clean.sh adopts an administrator session that is already active, even without a
+            // terminal, so "always skipped" would not be true.
+            lines.append("This preview left out system caches, which need an administrator password. Mole includes them only if an administrator session is already active.")
+        }
+        return lines
     }
 
     private func confirmationMessage(_ preview: MolePreview) -> String {
         var lines: [String] = []
         switch preview.operation {
         case .clean:
-            lines.append("Mole deletes these files permanently. They don't go to the Trash, and this can't be undone.")
-            // Said whether or not the Trash has anything in it now: Mole empties it by default,
-            // and anything trashed between this preview and the run goes with it.
-            if preview.notes.contains(where: { if case .emptiesTrash = $0 { return true } else { return false } }) {
-                lines.append("Mole also empties your Trash. Protect the Trash in the list if you want to keep it.")
-            } else if !cleanUp.isProtected(NSHomeDirectory() + "/.Trash") {
-                lines.append("Mole also empties the Trash by default. Protect it from Mole Settings to keep what's in it.")
-            }
-            if preview.notes.contains(.adminStepsSkipped) {
-                lines.append("System caches are skipped, because they need an administrator password.")
-            }
+            lines += cleanWarnings(preview, inTerminal: false)
         case .purge:
             lines.append("Mole deletes these folders permanently. Your projects' tools can rebuild them, but they don't go to the Trash.")
             lines.append("Mole skips projects you worked on recently.")
@@ -290,7 +319,9 @@ struct CleanUpView: View {
             return count == 1 ? "Uninstall \(cleanUp.selectedApps[0].name) in Terminal?" : "Uninstall \(count) apps in Terminal?"
         case .installer: return "Choose installers to remove in Terminal?"
         case .optimize: return "Optimize in Terminal?"
-        case .clean: return "Clean in Terminal, including system caches?"
+        case .clean:
+            guard let preview = cleanUp.handoffPreview else { return "Clean in Terminal?" }
+            return "Permanently delete \(reviewedBytes(preview).formattedBytes) of caches and logs in Terminal?"
         case .purge: return "Remove project files in Terminal?"
         }
     }
@@ -305,7 +336,9 @@ struct CleanUpView: View {
         case .optimize:
             return "Most optimizations need your administrator password, which Mole asks for in Terminal. Disker never handles your password.\n\n\(command)"
         case .clean:
-            return "Mole asks for your administrator password in Terminal to include system caches. Files are deleted permanently, and the Trash is emptied unless you protected it.\n\n\(command)"
+            guard let preview = cleanUp.handoffPreview else { return command }
+            let lines = cleanWarnings(preview, inTerminal: true) + ["Protected locations are always skipped.", command]
+            return lines.joined(separator: "\n\n")
         case .purge:
             return "Mole lets you choose which build folders to delete. They are deleted permanently.\n\n\(command)"
         }
@@ -321,7 +354,7 @@ struct HonestyNote: View {
         case .clean:
             Label(
                 "Clean deletes files permanently and empties the Trash, unless you protect it. "
-                    + "System caches need an administrator password, so Disker skips them.",
+                    + "System caches are left out unless an administrator session is already active.",
                 systemImage: "exclamationmark.triangle")
         case .purge:
             Label(

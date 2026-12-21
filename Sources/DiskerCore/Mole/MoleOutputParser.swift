@@ -159,9 +159,11 @@ public enum MoleOutputParser {
 
     /// The run's headline figure, from whichever wording this command and version uses.
     public static func summary(in output: String) -> MoleSummary? {
+        // "Removed:" and "Estimated space freed:" are 1.72's real-run lines for Clean and
+        // Purge; a "Removed: Partially measured" with no size is passed over.
         let prefixes = [
-            "Potential space:", "Would free approximately:", "Space freed:", "Freed:",
-            "Total freed:", "Total:",
+            "Potential space:", "Would free approximately:", "Removed:", "Estimated space freed:",
+            "Space freed:", "Freed:", "Total freed:", "Total:",
         ]
         for rawLine in output.split(separator: "\n").reversed() {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -393,6 +395,17 @@ public enum MoleCleanList {
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
         return formatter.date(from: String(line[dash.upperBound...]).trimmingCharacters(in: .whitespaces))
+    }
+
+    /// Whether a list read after a preview that started at `startedAt` was written by that
+    /// preview. The header's time decides when there is one; otherwise the file's own
+    /// modification time must be no earlier than the preview's start. With neither, it is
+    /// treated as left over from an earlier run, never as today's plan.
+    public static func isCurrent(_ text: String, modified: Date?, startedAt: Date) -> Bool {
+        // The header has whole seconds in local time, hence the small allowance.
+        if let generated = generatedAt(text) { return generated >= startedAt.addingTimeInterval(-2) }
+        guard let modified else { return false }
+        return modified >= startedAt.addingTimeInterval(-1)
     }
 
     public static func parse(_ text: String) -> [MolePathEntry] {

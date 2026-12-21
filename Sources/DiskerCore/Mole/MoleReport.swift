@@ -172,3 +172,77 @@ public struct MolePreview: Sendable {
         .parsed(categories: categories, totalReclaimable: reclaimableBytes)
     }
 }
+
+// MARK: - Whether a preview can be acted on
+
+extension MolePreview {
+
+    /// A row of an uninstall plan that Mole removes, as opposed to personal data it keeps.
+    public static func isUninstallRemoval(_ entry: MolePathEntry) -> Bool {
+        entry.section.lowercased().contains("removed")
+    }
+
+    /// The bytes the Review table itself lists. Clean counts each listed path once, plus
+    /// Mole's own rows for any section with no paths in its file list; Purge counts its
+    /// folders.
+    public var accountedBytes: UInt64 {
+        let fromPaths = paths.filter { $0.coveredBy == nil }.reduce(UInt64(0)) { $0 &+ ($1.size ?? 0) }
+        switch operation {
+        case .clean:
+            let sectionsWithPaths = Set(paths.map(\.section))
+            let fromRows = categories.filter { !sectionsWithPaths.contains($0.name) }
+                .reduce(UInt64(0)) { $0 &+ $1.totalSize }
+            return fromPaths &+ fromRows
+        case .purge:
+            return fromPaths
+        case .uninstall, .installer, .optimize:
+            return reclaimableBytes
+        }
+    }
+
+    /// Why this preview must not be run or handed to Terminal, in words for the Review
+    /// footer. Nil when it may.
+    ///
+    /// A confirmation quotes a figure; the table is what the user actually reviewed. When
+    /// Mole's figure is well above what the table adds up to, something the user was never
+    /// shown would go too, so the run is refused rather than trusted.
+    public var executionBlocker: String? {
+        switch operation {
+        case .clean, .purge:
+            if operation == .purge, paths.isEmpty {
+                return "Mole didn't list the folders it would delete."
+            }
+            if isEmpty { return "There's nothing to remove." }
+            let advertised = reclaimableBytes
+            let accounted = accountedBytes
+            if advertised > accounted &+ max(accounted / 50, 1_000_000) {
+                return "Mole's total (\(advertised.formattedBytes)) is more than the items listed here "
+                    + "add up to (\(accounted.formattedBytes)), so this list may be incomplete. "
+                    + "Updating Mole usually fixes this."
+            }
+            return nil
+        case .uninstall:
+            guard paths.contains(where: Self.isUninstallRemoval) else {
+                return "Disker couldn't find what Mole would remove in its plan."
+            }
+            return nil
+        case .installer:
+            return paths.isEmpty ? "There are no installers to remove." : nil
+        case .optimize:
+            return categories.isEmpty ? "Mole has nothing to optimize." : nil
+        }
+    }
+
+    /// Uninstall: whether every selected app's bundle is among the rows Mole would remove,
+    /// so the plan is about the apps the user chose and not a namesake.
+    public func coversApps(_ appPaths: [String]) -> Bool {
+        guard operation == .uninstall, !appPaths.isEmpty else { return false }
+        func canonical(_ path: String) -> String {
+            var value = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+            while value.count > 1, value.hasSuffix("/") { value.removeLast() }
+            return value
+        }
+        let removals = Set(paths.filter(Self.isUninstallRemoval).map { canonical($0.path) })
+        return appPaths.allSatisfy { removals.contains(canonical($0)) }
+    }
+}

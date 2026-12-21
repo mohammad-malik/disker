@@ -50,6 +50,34 @@ public struct MoleApp: Sendable, Identifiable, Hashable, Decodable {
         sizeText = try container.decodeIfPresent(String.self, forKey: .sizeText)
     }
 
+    /// Whether the name can go to Mole as an argument. One that starts with `-` would be read
+    /// as an option, and control characters have no business in an app name.
+    public var hasSafeUninstallName: Bool {
+        let name = uninstallName
+        return !name.trimmingCharacters(in: .whitespaces).isEmpty && !name.hasPrefix("-")
+            && !name.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+    }
+
+    /// The list Disker offers: apps it can pass to Mole safely, without Disker itself. Disker
+    /// is matched by bundle identifier and by its real location, so a copy reached through a
+    /// link is still recognised.
+    public static func offerable(
+        _ apps: [MoleApp], excludingBundleID bundleID: String?, path: String
+    ) -> [MoleApp] {
+        let own = canonical(path)
+        return apps.filter { app in
+            guard app.hasSafeUninstallName else { return false }
+            if let bundleID, !bundleID.isEmpty, app.bundleID == bundleID { return false }
+            return canonical(app.path) != own
+        }
+    }
+
+    static func canonical(_ path: String) -> String {
+        var value = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        while value.count > 1, value.hasSuffix("/") { value.removeLast() }
+        return value
+    }
+
     /// Decodes the JSON array. Anything else (an old Mole printing a text table) is nil.
     public static func decodeList(_ output: String) -> [MoleApp]? {
         guard let start = output.firstIndex(of: "["), let end = output.lastIndex(of: "]") else {

@@ -20,6 +20,8 @@ public final class MoleProcess: @unchecked Sendable {
     public enum Termination: Sendable, Equatable {
         case exited(Int32)
         case signaled(Int32)
+        /// Stop came before the launch, so Mole never started and nothing ran.
+        case notStarted
     }
 
     public struct Output: Sendable {
@@ -165,12 +167,19 @@ public final class MoleProcess: @unchecked Sendable {
             envp.forEach { free($0) }
         }
 
-        // Held across the spawn so a Stop pressed in the same instant sees the pid.
+        // Held across the spawn so a Stop pressed in the same instant either sees the pid or
+        // is seen here. A Stop that came first means Mole is never launched at all: sending it
+        // SIGINT a moment after it starts would still let it delete whatever it reached first.
         lock.lock()
+        if stopRequested {
+            lock.unlock()
+            close(outPipe[0]); close(outPipe[1])
+            close(errPipe[0]); close(errPipe[1])
+            return Output(stdout: "", stderr: "", termination: .notStarted, wasStopped: true)
+        }
         var pid: pid_t = 0
         let status = posix_spawn(&pid, executable, &actions, &attributes, argv, envp)
         if status == 0 { childPID = pid }
-        let stopEarly = stopRequested
         lock.unlock()
 
         close(outPipe[1])
@@ -179,7 +188,6 @@ public final class MoleProcess: @unchecked Sendable {
             close(outPipe[0]); close(errPipe[0])
             throw LaunchError.spawn(status)
         }
-        if stopEarly { stop() }
 
         // Both pipes drain at once. Reading one to the end before the other deadlocks as soon
         // as Mole fills the unread one's buffer.

@@ -147,6 +147,13 @@ final class AppModel {
     /// The Clean Up page: Mole's previews, runs and lists. Shared with the sidebar badge and
     /// the overview strip, so all three describe the same preview.
     let cleanUp = CleanUpModel()
+
+    init() {
+        // Mole coordination. Protecting a path in Clean Up changes what Disker may suggest,
+        // and a Clean that empties the Trash leaves nothing for ⌘Z to restore.
+        cleanUp.onSettingsChanged = { [weak self] in self?.reanalyzeAfterMoleSettingsChange() }
+        cleanUp.onTrashMayHaveBeenEmptied = { [weak self] in self?.undoManager.removeAllActions() }
+    }
     var scanState: ScanState = .idle {
         // Recommendations from the previous scan describe a disk that is being re-read, so
         // the panel says "Analyzing…" until the new ones arrive rather than showing either
@@ -236,7 +243,8 @@ final class AppModel {
     var isProvisional: Bool { isScanning && provisionalSnapshot != nil }
     /// Destructive actions (Trash / Empty Trash) are disabled on provisional or unloaded data.
     var canPerformDestructiveActions: Bool {
-        if case .loaded = scanState { return !isScanning }
+        // Not while Mole runs a real Clean either: it may empty the Trash Disker moves into.
+        if case .loaded = scanState { return !isScanning && !cleanUp.isRunning }
         return false
     }
     /// Subtitle text isolated from `ContentView.body` so progress ticks do not rebuild SplitShell.
@@ -364,8 +372,10 @@ final class AppModel {
         if scanWithoutAccess {
             UserDefaults.standard.set(true, forKey: Self.scansWithoutAccessKey)
         }
+        // The mode is left alone here: the sheet is still animating away, and switching it
+        // now flashed the after-scan wording ("0 folders were skipped") on the way out. It is
+        // set where the after-scan sheet is raised instead.
         showingAccessSheet = false
-        accessSheetMode = .afterScan
         let continuation = onboardingContinuation
         onboardingContinuation = nil
         continuation?.resume()
@@ -579,6 +589,7 @@ final class AppModel {
             if !hasFullDiskAccess, result.inaccessibleCount > 0,
                 !UserDefaults.standard.bool(forKey: Self.scansWithoutAccessKey)
             {
+                accessSheetMode = .afterScan
                 showingAccessSheet = true
             }
         } catch is CancellationError {
@@ -920,6 +931,25 @@ final class AppModel {
             }
         }
         undoManager.setActionName("Move \(recommendation.title) to Trash")
+    }
+
+    /// "Continue Anyway" on the after-scan sheet: remembered like "Scan Without Access", so
+    /// the sheet does not come back on every scan.
+    func continueWithoutAccess() {
+        UserDefaults.standard.set(true, forKey: Self.scansWithoutAccessKey)
+        showingAccessSheet = false
+    }
+
+    /// Re-runs the suggestions on the tree already loaded, after the Mole whitelist changed.
+    /// Mole coordination only: the analysis itself is the recommendation pipeline's.
+    private func reanalyzeAfterMoleSettingsChange() {
+        guard case .loaded(let result) = scanState, !isScanning else { return }
+        let generation = treeGeneration
+        Task {
+            let analyzed = await Self.analyzeOffMain(result)
+            guard generation == treeGeneration, case .loaded = scanState, !isScanning else { return }
+            recommendations = analyzed
+        }
     }
 
     func openFullDiskAccessSettings() {

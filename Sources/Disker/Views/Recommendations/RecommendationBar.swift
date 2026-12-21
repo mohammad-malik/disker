@@ -74,8 +74,15 @@ struct RecommendationBar: View {
             parts.append("No build folders or stale downloads found")
         }
         // Mole's figure only when a preview has actually been read; never its errors.
+        // A cached figure from an earlier session says when it was taken.
         if let mole = model.cleanUp.headline?.totalReclaimable, mole > 0 {
-            parts.append("Clean Up found \(mole.formattedBytes) of caches")
+            if let checked = model.cleanUp.headlineCheckedAt {
+                parts.append(
+                    "Clean Up found \(mole.formattedBytes) of caches "
+                        + checked.formatted(.relative(presentation: .named)))
+            } else {
+                parts.append("Clean Up found \(mole.formattedBytes) of caches")
+            }
         }
         return parts.joined(separator: " · ")
     }

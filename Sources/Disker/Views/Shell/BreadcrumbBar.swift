@@ -130,18 +130,23 @@ struct ChartTopBar: View {
             BreadcrumbBar(model: model, namespace: namespace)
                 .layoutPriority(1)
             Spacer(minLength: 0)
-            if model.currentRoot != nil, !model.legendTotals.isEmpty {
+            // Categories with nothing measured are left out: "Documents 0 bytes" read as a
+            // fact when the folder was skipped without Full Disk Access.
+            let totals = model.legendTotals.filter { $0.size > 0 }
+            if model.currentRoot != nil, !totals.isEmpty {
                 ViewThatFits(in: .horizontal) {
+                    // Down to three entries inline, or all of them when there are fewer.
                     ForEach(
-                        Array(stride(from: model.legendTotals.count, through: 3, by: -1)), id: \.self
+                        Array(stride(from: totals.count, through: min(3, totals.count), by: -1)),
+                        id: \.self
                     ) { count in
-                        CategoryLegend(totals: Array(model.legendTotals.prefix(count)))
+                        CategoryLegend(totals: Array(totals.prefix(count)))
                             .padding(.horizontal, 18)
                             .padding(.vertical, 10)
                             .fixedSize()
                             .floatingGlass(in: Capsule())
                     }
-                    CompactLegend(totals: model.legendTotals)
+                    CompactLegend(totals: totals)
                 }
             }
         }

@@ -454,7 +454,7 @@ struct MoleConfigFileTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let file = MoleConfigFile(kind: .whitelist, directory: directory)
         #expect(try file.add("/Users/alex/Library/Caches/Keep Me"))
-        let entries = file.entries()
+        let entries = try file.entries()
         #expect(entries.contains("~/.ollama/models/*"))
         #expect(entries.contains("FINDER_METADATA"))
         #expect(entries.last == "/Users/alex/Library/Caches/Keep Me")
@@ -471,7 +471,7 @@ struct MoleConfigFileTests {
 
         #expect(try !file.add(NSHomeDirectory() + "/Library/Caches/Keep"))
         #expect(try file.add("/tmp/other"))
-        #expect(file.contains(path: NSHomeDirectory() + "/Library/Caches/Keep"))
+        #expect(MoleWhitelist(entries: try file.entries()).protects(NSHomeDirectory() + "/Library/Caches/Keep"))
         #expect(try file.remove("~/Library/Caches/Keep"))
         let text = try String(contentsOf: url, encoding: .utf8)
         #expect(text == "# Mine\n\n# trailing comment\n/tmp/other\n")
@@ -483,8 +483,8 @@ struct MoleConfigFileTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         try "/Users/alex/Library/Caches/JetBrains*\n".write(
             to: directory.appendingPathComponent("whitelist"), atomically: true, encoding: .utf8)
-        let file = MoleConfigFile(kind: .whitelist, directory: directory)
-        #expect(file.contains(path: "/Users/alex/Library/Caches/JetBrains2026"))
-        #expect(!file.contains(path: "/Users/alex/Library/Caches/Other"))
+        let matcher = MoleWhitelist(entries: try MoleConfigFile(kind: .whitelist, directory: directory).entries())
+        #expect(matcher.protects("/Users/alex/Library/Caches/JetBrains2026"))
+        #expect(!matcher.protects("/Users/alex/Library/Caches/Other"))
     }
 }

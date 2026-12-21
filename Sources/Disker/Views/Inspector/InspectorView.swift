@@ -118,7 +118,12 @@ struct InspectorView: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.tint)
                 Spacer()
-                Button("Clear") { model.selectedSegment = nil }
+                // Clears the hover too: with the window inactive no mouse-exit arrives, and the
+                // panel went on describing whatever the pointer last crossed.
+                Button("Clear") {
+                    model.selectedSegment = nil
+                    model.hoveredSegment = nil
+                }
                     .buttonStyle(.link)
                     .font(.caption)
                     .keyboardShortcut(.escape, modifiers: [])
@@ -156,7 +161,8 @@ struct InspectorView: View {
                     open: { if let segment { model.drillDown(into: segment) } },
                     reveal: { if let segment { model.revealInFinder(segment) } },
                     copyPath: { if let segment { model.copyPath(segment) } },
-                    trash: { if let segment { model.requestDeletion(of: segment) } })
+                    trash: { if let segment { model.requestDeletion(of: segment) } },
+                    canTrash: model.canPerformDestructiveActions)
             }
         }
     }
@@ -275,16 +281,20 @@ struct InspectorView: View {
                 // and the material is never stacked on itself.
                 .buttonStyle(.bordered)
 
-                Button(role: .destructive) {
-                    model.requestDeletion(of: segment)
-                } label: {
-                    Label("Move to Trash…", systemImage: "trash")
-                        .frame(maxWidth: .infinity)
+                // Never offered for the scanned volume itself: there is no Trash to move a
+                // whole disk into.
+                if !segment.components.isEmpty {
+                    Button(role: .destructive) {
+                        model.requestDeletion(of: segment)
+                    } label: {
+                        Label("Move to Trash…", systemImage: "trash")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .controlSize(.large)
+                    .buttonStyle(.bordered)
+                    .disabled(segment.node.kind == .aggregate || !model.canPerformDestructiveActions)
+                    .help("Asks for confirmation first. Undo with ⌘Z.")
                 }
-                .controlSize(.large)
-                .buttonStyle(.bordered)
-                .disabled(segment.node.kind == .aggregate)
-                .help("Asks for confirmation first. Undo with ⌘Z.")
             }
         }
     }
@@ -346,6 +356,7 @@ private struct LargestItemRow: View {
     let reveal: () -> Void
     let copyPath: () -> Void
     let trash: () -> Void
+    var canTrash = true
 
     var body: some View {
         Button(action: select) {
@@ -381,7 +392,7 @@ private struct LargestItemRow: View {
             Button("Copy Path", action: copyPath)
             Divider()
             Button("Move to Trash…", role: .destructive, action: trash)
-                .disabled(child.kind == .aggregate)
+                .disabled(child.kind == .aggregate || !canTrash)
         }
         .accessibilityLabel("\(child.name), \(child.size.formattedBytes)")
         .accessibilityAddTraits(isSelected ? [.isSelected, .isButton] : .isButton)

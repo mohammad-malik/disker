@@ -59,6 +59,33 @@ struct MoleProcessTests {
         #expect(output.wasStopped)
         #expect(Date().timeIntervalSince(started) < 10)
     }
+
+    /// Stop pressed between creating the run and launching it. Signalling Mole a moment
+    /// after it starts would still let it delete whatever it reached first.
+    @Test("A Stop before launch means Mole never starts")
+    func stopBeforeLaunch() async throws {
+        let marker = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("mole-ran-\(UUID().uuidString)")
+        let process = shell("trap '' INT TERM; touch '\(marker.path)'")
+        process.stop()
+        let output = try await process.run()
+        #expect(output.termination == .notStarted)
+        #expect(output.wasStopped)
+        #expect(!output.succeeded)
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    @Test("A task cancelled before launch never starts Mole")
+    func cancelledBeforeLaunch() async throws {
+        let marker = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("mole-ran-\(UUID().uuidString)")
+        let process = shell("trap '' INT TERM; touch '\(marker.path)'")
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await process.run()
+        }
+        let output = try await task.value
+        #expect(output.termination == .notStarted)
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+    }
 }
 
 private final class LineCollector: @unchecked Sendable {

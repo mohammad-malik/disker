@@ -24,6 +24,8 @@ public struct MoleActivityLog: Sendable {
 
     public struct Event: Sendable, Hashable {
         public let command: String
+        /// The `run=` token Mole tags each line with, when it does.
+        public let runID: String?
         public let action: Action
         public let path: String
         /// Bytes for removals; nil for skips, whose parenthesis holds a reason instead.
@@ -33,6 +35,7 @@ public struct MoleActivityLog: Sendable {
 
     public struct SessionEnd: Sendable, Hashable {
         public let command: String
+        public let runID: String?
         public let items: Int
         public let bytes: UInt64
     }
@@ -82,22 +85,35 @@ public struct MoleActivityLog: Sendable {
     }
 
     private static let eventPattern = try! NSRegularExpression(
-        pattern: "^\\[[^\\]]+\\] \\[([a-z-]+)[^\\]]*\\] ([A-Z_]+) (.+?)(?: \\(([^()]*)\\))?$")
+        pattern: "^\\[[^\\]]+\\] \\[([a-z-]+)(?: run=([^\\]\\s]+))?[^\\]]*\\] ([A-Z_]+) (.+?)(?: \\(([^()]*)\\))?$")
+
+    private static let startPattern = try! NSRegularExpression(
+        pattern: "^# =+ ([a-z-]+)(?: run=(\\S+))? session started at ")
 
     private static let endPattern = try! NSRegularExpression(
-        pattern: "^# =+ ([a-z-]+)(?: run=\\S+)? session ended at [^,]+, ([0-9]+) items, (\\S+) =+")
+        pattern: "^# =+ ([a-z-]+)(?: run=(\\S+))? session ended at [^,]+, ([0-9]+) items, (\\S+) =+")
+
+    /// `# ========== clean run=… session started at …`: the command and its run id.
+    public static func sessionStart(from line: String) -> (command: String, runID: String?)? {
+        let range = NSRange(line.startIndex..<line.endIndex, in: line)
+        guard let match = startPattern.firstMatch(in: line, range: range),
+            let commandRange = Range(match.range(at: 1), in: line)
+        else { return nil }
+        return (String(line[commandRange]), Range(match.range(at: 2), in: line).map { String(line[$0]) })
+    }
 
     public static func event(from line: String) -> Event? {
         let range = NSRange(line.startIndex..<line.endIndex, in: line)
         guard let match = eventPattern.firstMatch(in: line, range: range),
             let commandRange = Range(match.range(at: 1), in: line),
-            let actionRange = Range(match.range(at: 2), in: line),
-            let pathRange = Range(match.range(at: 3), in: line)
+            let actionRange = Range(match.range(at: 3), in: line),
+            let pathRange = Range(match.range(at: 4), in: line)
         else { return nil }
-        let note = Range(match.range(at: 4), in: line).map { String(line[$0]) }
+        let note = Range(match.range(at: 5), in: line).map { String(line[$0]) }
         let action = Action(rawValue: String(line[actionRange])) ?? .other
         return Event(
             command: String(line[commandRange]),
+            runID: Range(match.range(at: 2), in: line).map { String(line[$0]) },
             action: action,
             path: String(line[pathRange]),
             size: note.flatMap { MoleOutputParser.bytes(from: $0) },
@@ -108,11 +124,12 @@ public struct MoleActivityLog: Sendable {
         let range = NSRange(line.startIndex..<line.endIndex, in: line)
         guard let match = endPattern.firstMatch(in: line, range: range),
             let commandRange = Range(match.range(at: 1), in: line),
-            let itemsRange = Range(match.range(at: 2), in: line),
-            let sizeRange = Range(match.range(at: 3), in: line)
+            let itemsRange = Range(match.range(at: 3), in: line),
+            let sizeRange = Range(match.range(at: 4), in: line)
         else { return nil }
         return SessionEnd(
             command: String(line[commandRange]),
+            runID: Range(match.range(at: 2), in: line).map { String(line[$0]) },
             items: Int(line[itemsRange]) ?? 0,
             bytes: MoleOutputParser.bytes(from: String(line[sizeRange])) ?? 0)
     }
@@ -130,17 +147,32 @@ public struct MoleRunTally: Sendable, Equatable {
 
     public init() {}
 
-    /// Folds in lines for `command` only. A dry run started in Terminal at the same time
-    /// writes to the same file under a different tag.
+    /// The run these totals belong to: the first session of `command` that starts after
+    /// Disker began reading. Lines from any other run are ignored, so a clean started in
+    /// Terminal at the same moment is never counted as Disker's.
+    public var runID: String?
+
+    /// Whether anything at all has been read for this run. Without it, "0 bytes freed" and
+    /// "Disker couldn't tell" look the same.
+    public var hasEvidence: Bool {
+        sessionEnd != nil || removedCount > 0 || skippedCount > 0 || failedCount > 0
+    }
+
+    /// Folds in lines for `command`, and for this run only. A dry run started in Terminal at
+    /// the same time writes to the same file under a different tag.
     public mutating func absorb(_ lines: [String], command: String) {
         for line in lines {
+            if let start = MoleActivityLog.sessionStart(from: line) {
+                if start.command == command, runID == nil { runID = start.runID }
+                continue
+            }
             if let end = MoleActivityLog.sessionEnd(from: line), end.command == command {
-                sessionEnd = end
+                if belongsToRun(end.runID) { sessionEnd = end }
                 continue
             }
-            guard let event = MoleActivityLog.event(from: line), event.command == command else {
-                continue
-            }
+            guard let event = MoleActivityLog.event(from: line), event.command == command,
+                belongsToRun(event.runID)
+            else { continue }
             switch event.action {
             case .removed, .trashed:
                 removedCount += 1
@@ -156,9 +188,18 @@ public struct MoleRunTally: Sendable, Equatable {
         }
     }
 
+    /// Adopts the first run id seen when no session-start line named one.
+    private mutating func belongsToRun(_ id: String?) -> Bool {
+        guard let id else { return true }
+        if let runID { return runID == id }
+        runID = id
+        return true
+    }
+
     public static func == (lhs: MoleRunTally, rhs: MoleRunTally) -> Bool {
         lhs.removedCount == rhs.removedCount && lhs.removedBytes == rhs.removedBytes
             && lhs.skippedCount == rhs.skippedCount && lhs.failedCount == rhs.failedCount
             && lhs.lastPath == rhs.lastPath && lhs.sessionEnd == rhs.sessionEnd
+            && lhs.runID == rhs.runID
     }
 }

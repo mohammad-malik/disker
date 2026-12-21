@@ -96,6 +96,11 @@ struct CleanUpDone: View {
                     Text(title)
                         .font(.title2.weight(.semibold))
                         .monospacedDigit()
+                    if outcome.freedBytes == nil, outcome.failure == nil {
+                        Text("Disker couldn't read what Mole removed. Re-scan to see the disk as it is now.")
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
                     if let failure = outcome.failure {
                         Text(failure.message)
                             .foregroundStyle(.secondary)
@@ -104,8 +109,8 @@ struct CleanUpDone: View {
                     }
 
                     Form {
-                        LabeledContent("Freed", value: outcome.freedBytes.formattedBytes)
-                        LabeledContent("Items removed", value: outcome.itemCount.formatted())
+                        LabeledContent("Freed", value: outcome.freedBytes?.formattedBytes ?? "Unknown")
+                        LabeledContent("Items removed", value: outcome.itemCount?.formatted() ?? "Unknown")
                         if outcome.tally.skippedCount > 0 {
                             LabeledContent("Skipped (protected)", value: outcome.tally.skippedCount.formatted())
                         }
@@ -152,9 +157,11 @@ struct CleanUpDone: View {
     }
 
     private var title: String {
-        if outcome.wasStopped { return "Stopped — \(outcome.freedBytes.formattedBytes) freed" }
+        if outcome.wasStopped {
+            return outcome.freedBytes.map { "Stopped — \($0.formattedBytes) freed" } ?? "Stopped"
+        }
         if outcome.failure != nil { return "Mole stopped with an error" }
-        return "Freed \(outcome.freedBytes.formattedBytes)"
+        return outcome.freedBytes.map { "Freed \($0.formattedBytes)" } ?? "Finished"
     }
 
     private var symbol: String {
