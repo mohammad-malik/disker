@@ -30,13 +30,81 @@ public struct SunburstSegment: Sendable, Identifiable {
     public var midAngle: Double { (startAngle + endAngle) / 2 }
 }
 
-/// Turns a scanned tree into ring geometry.
+/// Spatial index for O(log n) sunburst hit-testing, bucketed by ring and sorted by angle.
 ///
-/// Two limits keep this tractable and legible. Wedges thinner than `minimumAngle` are merged
-/// into a trailing "other" wedge — below roughly half a degree a wedge is a hairline that
-/// cannot be clicked or understood, and a full volume would otherwise produce hundreds of
-/// thousands of them. Depth is capped at `maxRings` because rings past the fourth are only a
-/// few points wide.
+/// Built once alongside `SunburstLayout.build(...)` so mouse-move hit-testing never scans
+/// every wedge linearly.
+public struct SunburstHitIndex: Sendable {
+    private let rings: [[SunburstSegment]]
+
+    public init(segments: [SunburstSegment]) {
+        guard let maxRing = segments.map(\.ring).max(), maxRing >= 0 else {
+            self.rings = []
+            return
+        }
+        var buckets = Array(repeating: [SunburstSegment](), count: maxRing + 1)
+        for segment in segments where segment.ring >= 0 {
+            buckets[segment.ring].append(segment)
+        }
+        // `SunburstLayout.build` emits each ring in ascending `startAngle` order, so this
+        // check is O(k) in the common case and still guarantees correctness for manual inputs.
+        for i in buckets.indices {
+            let bucket = buckets[i]
+            var sorted = true
+            if bucket.count > 1 {
+                for j in 1..<bucket.count where bucket[j].startAngle < bucket[j - 1].startAngle {
+                    sorted = false
+                    break
+                }
+            }
+            if !sorted {
+                buckets[i].sort { $0.startAngle < $1.startAngle }
+            }
+        }
+        self.rings = buckets
+    }
+
+    /// Finds the wedge under `offset` (relative to the chart centre) in O(log k) time.
+    public func segment(
+        at offset: (x: Double, y: Double),
+        innerRadius: Double,
+        ringWidth: Double
+    ) -> SunburstSegment? {
+        guard ringWidth > 0 else { return nil }
+        let radius = (offset.x * offset.x + offset.y * offset.y).squareRoot()
+        guard radius > innerRadius else { return nil }
+
+        let ring = Int((radius - innerRadius) / ringWidth)
+        guard ring >= 0, ring < rings.count else { return nil }
+
+        let bucket = rings[ring]
+        guard !bucket.isEmpty else { return nil }
+
+        // atan2 measured clockwise from 12 o'clock, normalised to 0..2π to match layout.
+        var angle = atan2(offset.x, -offset.y)
+        if angle < 0 { angle += 2 * .pi }
+
+        // Binary search for the rightmost segment with `startAngle <= angle`.
+        var lo = 0
+        var hi = bucket.count - 1
+        var candidate = -1
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2
+            if bucket[mid].startAngle <= angle {
+                candidate = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+
+        guard candidate >= 0 else { return nil }
+        let hit = bucket[candidate]
+        return angle >= hit.startAngle && angle < hit.endAngle ? hit : nil
+    }
+}
+
+/// Turns a scanned tree into ring geometry.
 public enum SunburstLayout {
 
     public struct Options: Sendable {
@@ -76,8 +144,6 @@ public enum SunburstLayout {
             for child in children {
                 let sweep = available * (Double(child.size) / Double(parentTotal))
                 if sweep < options.minimumAngle {
-                    // Too thin to draw or click. Accumulate rather than discard so the ring
-                    // still spans the parent's full arc and the sizes stay honest.
                     mergedSize &+= child.size
                     mergedCount += child.fileCount
                     continue
@@ -143,26 +209,15 @@ public enum SunburstLayout {
 
     /// Finds the wedge under a point expressed relative to the chart centre.
     ///
-    /// Converts to polar coordinates and looks up the ring directly, so cost is independent
-    /// of how many wedges are drawn — hit-testing thousands of paths per mouse-move would
-    /// not hold 60fps.
+    /// Prefer holding a `SunburstHitIndex` across pointer moves; this convenience wrapper
+    /// keeps existing call sites working with the same semantics.
     public static func segment(
         at offset: (x: Double, y: Double),
         in segments: [SunburstSegment],
         innerRadius: Double,
         ringWidth: Double
     ) -> SunburstSegment? {
-        let radius = (offset.x * offset.x + offset.y * offset.y).squareRoot()
-        guard radius > innerRadius else { return nil }
-
-        let ring = Int((radius - innerRadius) / ringWidth)
-
-        // atan2 measured clockwise from 12 o'clock, normalised to 0..2π to match layout.
-        var angle = atan2(offset.x, -offset.y)
-        if angle < 0 { angle += 2 * .pi }
-
-        return segments.first {
-            $0.ring == ring && angle >= $0.startAngle && angle < $0.endAngle
-        }
+        SunburstHitIndex(segments: segments)
+            .segment(at: offset, innerRadius: innerRadius, ringWidth: ringWidth)
     }
 }
