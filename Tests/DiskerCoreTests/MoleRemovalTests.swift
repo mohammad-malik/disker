@@ -410,6 +410,32 @@ struct AdminStepTests {
         #expect(!box.exists(kept))
     }
 
+    @Test("After Stop, Disker waits for the step in hand and nothing after it runs")
+    func stopWaitsForStepInHand() async throws {
+        let box = try Sandbox()
+        defer { box.remove() }
+        let quoted = { (name: String) in MoleConfiguration.shellQuoted(box.root + "/" + name) }
+        let steps = [
+            AdminStep(id: "a", title: "A", command: "touch \(quoted("began")); sleep 1; touch \(quoted("landed"))"),
+            AdminStep(id: "b", title: "B", command: "touch \(quoted("after"))"),
+        ]
+        let permit = try #require(AdminPermit())
+        #expect(!permit.isHeld)
+        let run = Task { try await runAsUser(steps, permit: permit.path) }
+        while !box.exists(box.root + "/began") { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(permit.isHeld)
+
+        permit.withdraw()
+        // Cancelled, as the real caller is.
+        let waiting = Task { await permit.waitForScript() }
+        waiting.cancel()
+        await waiting.value
+        #expect(box.exists(box.root + "/landed"))
+        #expect(!permit.isHeld)
+        #expect(try await run.value == [true, nil])
+        #expect(!box.exists(box.root + "/after"))
+    }
+
     @Test("Stopped before it starts, the administrator prompt never opens")
     func cancelledBeforePrompt() async {
         let task = Task {

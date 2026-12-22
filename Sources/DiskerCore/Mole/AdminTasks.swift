@@ -38,15 +38,20 @@ public enum AdminScript {
 
     /// A script that runs each step in its own subshell and reports it.
     ///
-    /// `permit` is a file Disker creates before asking for the password and deletes on Stop.
-    /// Disker can't signal a script running as root, so each step looks for it first: once it
-    /// is gone nothing more starts, even if the password is entered afterwards.
+    /// `permit` is an `AdminPermit`'s path. Each step looks for it first, so once Stop has
+    /// deleted it nothing more starts, even if the password is entered afterwards. The script
+    /// keeps it open for reading until it ends, which is how Disker knows it has. Read-only on
+    /// purpose: root must never write to a path the user could swap. Opening it waits for
+    /// Disker's end, so nothing runs if Disker has gone. Steps don't inherit it.
     static func script(for steps: [AdminStep], permit: String) -> String {
         let permit = MoleConfiguration.shellQuoted(permit)
-        var lines = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "export PATH"]
+        var lines = [
+            "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "export PATH",
+            "[ -e \(permit) ] || exit 0", "exec 9<\(permit) || exit 0",
+        ]
         for (index, step) in steps.enumerated() {
             lines.append("[ -e \(permit) ] || exit 0")
-            lines.append("if ( \(step.command) ) </dev/null >/dev/null 2>&1; then echo \(okMarker) \(index); else echo \(failMarker) \(index); fi")
+            lines.append("if ( \(step.command) ) </dev/null >/dev/null 2>&1 9<&-; then echo \(okMarker) \(index); else echo \(failMarker) \(index); fi")
         }
         return lines.joined(separator: "\n") + "\n"
     }
@@ -108,7 +113,8 @@ public enum AdminScript {
         /// The user pressed Cancel in the password prompt.
         case cancelled
         /// Stop was pressed first. Steps not yet started won't run, but one already under way
-        /// as root may have finished, and its report is lost.
+        /// as root may have finished, and its report is lost. By now the script has ended, or
+        /// ten seconds have passed waiting for it.
         case stopped
         case failed(String)
     }
@@ -120,13 +126,11 @@ public enum AdminScript {
     /// task closes the prompt and keeps any step that hasn't started from running.
     public static func run(_ steps: [AdminStep], prompt: String) async -> RunResult {
         guard !steps.isEmpty else { return .finished([]) }
-        let permit = FileManager.default.temporaryDirectory
-            .appendingPathComponent("disker-admin-\(UUID().uuidString)").path
-        guard FileManager.default.createFile(atPath: permit, contents: nil) else {
+        guard let permit = AdminPermit() else {
             return .failed("Disker couldn't prepare the administrator step.")
         }
-        defer { unlink(permit) }
-        let script = script(for: steps, permit: permit)
+        defer { permit.withdraw() }
+        let script = script(for: steps, permit: permit.path)
         let process = MoleProcess(
             executable: "/usr/bin/osascript",
             arguments: [
@@ -138,11 +142,15 @@ public enum AdminScript {
             environment: ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": NSHomeDirectory()],
             workingDirectory: "/")
         let output: MoleProcess.Output
+        // A task of its own, so cancelling this one reaches the process only through the
+        // handler below: the permit has to be gone before the prompt is told to close.
+        let job = Task { try await process.run() }
         do {
             output = try await withTaskCancellationHandler {
-                try await process.run()
+                try await job.value
             } onCancel: {
-                unlink(permit)
+                permit.withdraw()
+                process.stop()
             }
         } catch {
             return .failed(error.localizedDescription)
@@ -150,13 +158,66 @@ public enum AdminScript {
         if output.termination == .exited(0) {
             return .finished(results(in: output.stdout, count: steps.count))
         }
-        if output.wasStopped { return .stopped }
+        if output.wasStopped {
+            // The script runs as root and outlives osascript, so a move in hand may still land.
+            await permit.waitForScript()
+            return .stopped
+        }
         // -128 is AppleScript's "User canceled."
         if output.stderr.contains("-128") || output.stderr.lowercased().contains("user canceled") {
             return .cancelled
         }
         let message = output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
         return .failed(message.isEmpty ? "The administrator step didn't finish." : message)
+    }
+}
+
+/// Leave for an administrator script to run, which Disker can take back.
+///
+/// Disker can't signal a process running as root, and that process can outlive the
+/// `osascript` that started it. So the permit is a named pipe: deleting it stops further
+/// steps, and Disker's end reports whether the script still holds the other one.
+final class AdminPermit: Sendable {
+    let path: String
+    private let writer: Int32
+
+    init?() {
+        path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("disker-admin-\(UUID().uuidString)").path
+        guard mkfifo(path, 0o600) == 0 else { return nil }
+        // A pipe can't be opened for writing alone until something reads it, so a reader is
+        // opened for a moment.
+        let reader = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        writer = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC)
+        if reader >= 0 { close(reader) }
+        // No SIGPIPE: writing with no reader is the question being asked, not a mistake.
+        guard writer >= 0, fcntl(writer, F_SETNOSIGPIPE, 1) == 0 else {
+            if writer >= 0 { close(writer) }
+            unlink(path)
+            return nil
+        }
+    }
+
+    deinit {
+        close(writer)
+        unlink(path)
+    }
+
+    func withdraw() { unlink(path) }
+
+    /// Whether a script has the permit open. A full pipe (EAGAIN) still has a reader.
+    var isHeld: Bool {
+        var byte: UInt8 = 0
+        return write(writer, &byte, 1) == 1 || errno != EPIPE
+    }
+
+    /// Returns once no script holds the permit, or after `limit`.
+    func waitForScript(limit: Duration = .seconds(10)) async {
+        let deadline = ContinuousClock.now + limit
+        while isHeld, ContinuousClock.now < deadline {
+            // In a task of its own: the caller is cancelled by now, and its sleeps return at once.
+            await Task.detached { try? await Task.sleep(for: .milliseconds(50)) }.value
+        }
     }
 }
 
