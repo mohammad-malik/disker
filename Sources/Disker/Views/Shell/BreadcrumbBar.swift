@@ -26,16 +26,19 @@ struct BreadcrumbBar: View {
     private static let maximumVisible = 4
 
     var body: some View {
-        let count = model.breadcrumb.count
+        // Rows carry their folder with them. When the path gets shorter, SwiftUI can redraw a
+        // row that is about to go before it drops it, so a row that looked its folder up by
+        // position in the live path read past the end and crashed.
+        let path = Array(model.breadcrumb.enumerated())
         HStack(spacing: 12) {
-            if count > Self.maximumVisible {
-                crumb(node: model.breadcrumb[0], index: 0)
-                overflowMenu(hidden: 1..<(count - 2))
-                ForEach((count - 2)..<count, id: \.self) { index in
-                    crumb(node: model.breadcrumb[index], index: index)
+            if path.count > Self.maximumVisible {
+                crumb(node: path[0].element, index: 0)
+                overflowMenu(hidden: Array(path[1..<(path.count - 2)]))
+                ForEach(path.suffix(2), id: \.offset) { index, node in
+                    crumb(node: node, index: index)
                 }
             } else {
-                ForEach(Array(model.breadcrumb.enumerated()), id: \.offset) { index, node in
+                ForEach(path, id: \.offset) { index, node in
                     crumb(node: node, index: index)
                 }
             }
@@ -45,10 +48,10 @@ struct BreadcrumbBar: View {
             value: model.breadcrumb.count)
     }
 
-    private func overflowMenu(hidden: Range<Int>) -> some View {
+    private func overflowMenu(hidden: [(offset: Int, element: FileNode)]) -> some View {
         Menu {
-            ForEach(hidden.reversed(), id: \.self) { index in
-                Button(model.breadcrumb[index].name) { model.drillUp(to: index) }
+            ForEach(hidden.reversed(), id: \.offset) { index, node in
+                Button(node.name) { model.drillUp(to: index) }
             }
         } label: {
             Image(systemName: "ellipsis")
