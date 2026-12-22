@@ -202,6 +202,12 @@ final class CleanUpModel {
     private var knownFingerprints: (whitelist: MoleConfigFile.Fingerprint?, purgePaths: MoleConfigFile.Fingerprint?)?
 
     var isRunning: Bool { gate.isRunning }
+    /// A run is at its administrator steps: the password prompt, or a step running as root.
+    var isWaitingForAdmin: Bool {
+        guard let running = gate.runningOperation, case .running(let progress) = phases[running]
+        else { return false }
+        return progress.isWaitingForAdmin
+    }
     /// Any preview, of any operation.
     var isPreviewing: Bool { gate.isPreviewing }
     /// A preview or a run is in flight, so the tool picker and settings stay put.

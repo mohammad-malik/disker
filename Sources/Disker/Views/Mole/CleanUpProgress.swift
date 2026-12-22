@@ -105,7 +105,7 @@ struct CleanUpRunning: View {
                         if progress.isWaitingForAdmin {
                             Label(
                                 progress.isStopping
-                                    ? "Finishing the administrator step in progress…"
+                                    ? "Stopping…"
                                     : "Waiting for the administrator password…",
                                 systemImage: "lock.shield")
                                 .font(.title2.weight(.semibold))
