@@ -6,8 +6,8 @@
 
 Disker does not include, bundle, link against, or redistribute any part of Mole. It locates an
 existing `mole` on your `PATH` and runs it as a separate process, reading its output over a
-pipe or pseudo-terminal. Everything under `Sources/DiskerCore/Mole/` is original Disker code —
-a client, an output parser, and a terminal emulator — written against Mole's command-line
+pipe. Everything under `Sources/DiskerCore/Mole/` is original Disker code —
+a client, an output parser, and Disker's own removal steps — written against Mole's command-line
 interface and printed output, not derived from its source.
 
 Under the FSF's own reading of the GPL, that is the textbook case of two separate programs

@@ -116,46 +116,75 @@ extension FileNode {
     /// is folded into one synthetic `.aggregate` child. Sizes and counts are preserved
     /// exactly — only per-file identity is lost, and only for files too small to be
     /// individually actionable.
+    ///
+    /// `foldedSize` and `foldedCount` carry small single-link files that the scanner already
+    /// folded without allocating individual `FileNode`s.
     static func directory(
         name: String,
         rawChildren: [FileNode],
+        foldedSize: UInt64 = 0,
+        foldedCount: Int = 0,
         options: ScanOptions,
         flags: Flags = [],
         accessTime: Date? = nil
     ) -> FileNode {
-        let totalSize = rawChildren.reduce(UInt64(0)) { $0 &+ $1.size }
-        let totalFiles = rawChildren.reduce(0) { $0 + $1.fileCount }
+        var totalSize: UInt64 = foldedSize
+        var totalFiles = foldedCount
+        var aggSize: UInt64 = foldedSize
+        var aggCount = foldedCount
 
-        // Directories are always retained: they carry the structure the chart is drawn from.
+        // Directories and `.uproject` markers are always retained: directories carry the
+        // chart hierarchy, and `.uproject` files are required for Unreal Engine project
+        // detection even when smaller than `smallFileThreshold`.
         var retained: [FileNode] = []
-        var folded: [FileNode] = []
+        retained.reserveCapacity(min(rawChildren.count, options.maxChildrenPerDirectory) + 1)
         for child in rawChildren {
-            if child.isDirectory || child.size >= options.smallFileThreshold {
+            totalSize &+= child.size
+            totalFiles += child.fileCount
+            if child.isDirectory || child.size >= options.smallFileThreshold
+                || Self.isRetainedMarker(child)
+            {
                 retained.append(child)
             } else {
-                folded.append(child)
+                aggSize &+= child.size
+                aggCount += child.fileCount
             }
         }
 
-        retained.sort { $0.size > $1.size }
-
-        if retained.count > options.maxChildrenPerDirectory {
-            folded.append(contentsOf: retained[options.maxChildrenPerDirectory...])
-            retained.removeSubrange(options.maxChildrenPerDirectory...)
+        if retained.count > 1 {
+            retained.sort { $0.size > $1.size }
         }
 
-        if !folded.isEmpty {
-            let foldedSize = folded.reduce(UInt64(0)) { $0 &+ $1.size }
-            let foldedCount = folded.reduce(0) { $0 + $1.fileCount }
-            retained.append(
-                FileNode(
-                    name: "\(foldedCount) smaller items",
-                    size: foldedSize,
-                    kind: .aggregate,
-                    fileCount: foldedCount
-                )
+        if retained.count > options.maxChildrenPerDirectory {
+            var keptOverflowMarkers: [FileNode] = []
+            for idx in options.maxChildrenPerDirectory..<retained.count {
+                let overflow = retained[idx]
+                if Self.isRetainedMarker(overflow) {
+                    keptOverflowMarkers.append(overflow)
+                } else {
+                    aggSize &+= overflow.size
+                    aggCount += overflow.fileCount
+                }
+            }
+            retained.removeSubrange(options.maxChildrenPerDirectory...)
+            if !keptOverflowMarkers.isEmpty {
+                retained.append(contentsOf: keptOverflowMarkers)
+            }
+        }
+
+        if aggCount > 0 {
+            let aggregate = FileNode(
+                name: "\(aggCount) smaller items",
+                size: aggSize,
+                kind: .aggregate,
+                fileCount: aggCount
             )
-            retained.sort { $0.size > $1.size }
+            // Insert in sorted descending order without re-sorting the entire array.
+            var insertAt = retained.count
+            while insertAt > 0 && retained[insertAt - 1].size < aggSize {
+                insertAt -= 1
+            }
+            retained.insert(aggregate, at: insertAt)
         }
 
         return FileNode(
@@ -167,5 +196,9 @@ extension FileNode {
             fileCount: totalFiles,
             accessTime: accessTime
         )
+    }
+
+    private static func isRetainedMarker(_ node: FileNode) -> Bool {
+        node.kind == .file && node.name.hasSuffix(".uproject")
     }
 }

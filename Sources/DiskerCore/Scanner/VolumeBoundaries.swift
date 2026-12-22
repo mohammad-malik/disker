@@ -17,8 +17,9 @@ import Foundation
 ///
 ///   * `/usr/share/firmlinks` — the table macOS itself uses to graft data-volume directories
 ///     onto the system volume (`/Users`, `/Applications`, `/opt`, `/private`, …).
-///   * `getmntinfo(3)` — every real mount point, covering external drives, disk images,
-///     and network shares.
+///   * `getmntinfo_r_np(3)` — every real mount point, covering external drives, disk images,
+///     and network shares, without sharing a process-global static buffer across concurrent
+///     scans or reconciles.
 ///
 /// Both are small, read once, and checked with an O(1) set lookup, so this costs nothing
 /// per directory.
@@ -56,10 +57,20 @@ public struct VolumeBoundaries: Sendable {
             }
         }
 
+        let dataPrefix = "/System/Volumes/Data"
+        let scanningDataVolume = scanRoot == dataPrefix || scanRoot.hasPrefix(dataPrefix + "/")
+
         // Every mount point other than the scan root itself. Descending into these would
         // either double-count (nested volumes) or block on a slow network share.
+        // Use the thread-safe `getmntinfo_r_np` so overlapping scans and subtree reconciles
+        // never race on `getmntinfo`'s shared static buffer.
         var buffer: UnsafeMutablePointer<statfs>?
-        let count = getmntinfo(&buffer, MNT_NOWAIT)
+        let count = getmntinfo_r_np(&buffer, MNT_NOWAIT)
+        defer {
+            if let buffer {
+                free(buffer)
+            }
+        }
         if count > 0, let buffer {
             for index in 0..<Int(count) {
                 var entry = buffer[index]
@@ -69,6 +80,17 @@ public struct VolumeBoundaries: Sendable {
                 }
                 if !mountPoint.isEmpty, mountPoint != "/", mountPoint != scanRoot {
                     paths.insert(mountPoint)
+                    // When scanning /System/Volumes/Data, mounts reported at `/` (such as
+                    // /Volumes/External or /System/Volumes/Recovery) can also be reached
+                    // underneath the data volume prefix. Register the prefixed path as a
+                    // boundary too so traversal never crosses into them via Data.
+                    if scanningDataVolume,
+                        mountPoint != dataPrefix,
+                        !mountPoint.hasPrefix(dataPrefix + "/"),
+                        mountPoint.hasPrefix("/")
+                    {
+                        paths.insert(dataPrefix + mountPoint)
+                    }
                 }
             }
         }

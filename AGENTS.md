@@ -120,8 +120,9 @@ functional layer floating *above* the content layer, and does not belong in the 
 layer itself. This app follows that literally, and an earlier version did the opposite —
 so a few things look like omissions but are deliberate:
 
-- Content surfaces use standard materials. Only the toolbar, sidebar, inspector, sheets
-  and a small set of controls floating over the sunburst are glass.
+- Content surfaces use standard materials. Only the toolbar, sidebar, inspector, sheets,
+  a small set of controls floating over the sunburst, and Clean Up's floating tool switcher
+  and action bar (`Views/Mole/CleanUpChrome.swift`) are glass.
 - Nothing draws a border, shadow or gradient on top of `.glassEffect`. The material
   supplies its own adaptive shadow and specular edge; hand-drawn ones are what made the
   previous version read as flat frosted cards.

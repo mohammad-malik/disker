@@ -89,9 +89,13 @@ public enum VolumeCatalog {
         }
     }
 
+    /// Selects the default volume from an already-discovered list without re-querying mounts.
+    public static func defaultVolume(in volumes: [Volume]) -> Volume? {
+        volumes.first { $0.path == "/System/Volumes/Data" } ?? volumes.first
+    }
+
     /// The volume Disker opens on.
     public static func defaultVolume() -> Volume? {
-        mountedVolumes().first { $0.path == "/System/Volumes/Data" }
-            ?? mountedVolumes().first
+        defaultVolume(in: mountedVolumes())
     }
 }

@@ -17,8 +17,42 @@ enum DebloatWindow {
     }
 }
 
+/// Asks before quitting while Mole is deleting, and keeps Disker alive until Mole has
+/// stopped. Quitting straight away sent only Mole's first interrupt, and the escalation
+/// scheduled after it died with the app.
+final class DiskerAppDelegate: NSObject, NSApplicationDelegate {
+    weak var cleanUp: CleanUpModel?
+
+    @MainActor
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let cleanUp, cleanUp.isRunning else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "Mole is still cleaning up"
+        alert.informativeText =
+            "Quitting stops Mole. Files it has already deleted stay deleted."
+        alert.addButton(withTitle: "Stop and Quit")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons.first?.hasDestructiveAction = true
+        guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+        cleanUp.stopRun()
+        Task { @MainActor in
+            // Waits for a move in hand to finish, however long, and for Mole or Homebrew,
+            // which are killed after six seconds. Only an administrator step may be left
+            // behind, after fifteen: it runs outside Disker, finishes on its own, and none
+            // follows it.
+            let deadline = ContinuousClock.now + .seconds(15)
+            while cleanUp.isRunning, !cleanUp.isWaitingForAdmin || ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+}
+
 @main
 struct DiskerApp: App {
+    @NSApplicationDelegateAdaptor(DiskerAppDelegate.self) private var appDelegate
     @State private var model = AppModel()
     @State private var appearance = AppearanceController()
 
@@ -26,7 +60,10 @@ struct DiskerApp: App {
         WindowGroup {
             ContentView(model: model, appearance: appearance)
                 .frame(minWidth: 940, minHeight: 620)
-                .task { appearance.start() }
+                .task {
+                    appDelegate.cleanUp = model.cleanUp
+                    appearance.start()
+                }
         }
         .defaultSize(width: 1360, height: 880)
         // No `.hiddenTitleBar`: a standard window is what gets the floating glass toolbar,
@@ -62,12 +99,14 @@ struct DiskerApp: App {
         .defaultSize(width: 1000, height: 700)
 
         Settings { SettingsView(model: model, appearance: appearance) }
+            .windowResizability(.contentSize)
     }
 }
 
 struct ContentView: View {
     @Bindable var model: AppModel
     @Bindable var appearance: AppearanceController
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         // AppKit, not `NavigationSplitView` — see `SplitShell` for the four SwiftUI
@@ -77,7 +116,8 @@ struct ContentView: View {
         // toolbar button or the ⌃⌘I menu item flips the preference.
         SplitShell(
             model: model,
-            inspectorVisible: model.showsInspector && model.sectionSupportsInspector)
+            inspectorVisible: model.showsInspector && model.sectionSupportsInspector,
+            sectionSupportsInspector: model.sectionSupportsInspector)
         // The split view has to reach the top of the window for the macOS 27 sidebar to look
         // like a macOS 27 sidebar. SwiftUI lays a representable out inside the window's safe
         // area, which starts below the titlebar, so the columns began 52pt down and the
@@ -86,32 +126,45 @@ struct ContentView: View {
         // AppKit still insets the *contents* of each column, so nothing ends up under the
         // toolbar. Empty on macOS 26, where the columns are inset panels by design.
         .ignoresSafeArea(.container, edges: SystemLook.isFlushSidebar ? .top : [])
-        .navigationTitle(model.volume?.name ?? "Disker")
-        .navigationSubtitle(subtitle)
+        // Presented from the window's root rather than from one column, since it is about the
+        // whole app and now appears before anything else, during onboarding.
+        .sheet(isPresented: $model.showingAccessSheet) {
+            FullDiskAccessSheet(model: model)
+        }
+        // The title names where you are, the subtitle what you are looking at — the way
+        // Finder and Mail title their windows after the selected sidebar item.
+        .navigationTitle(model.section.title)
+        // Isolated so live scan progress ticks never re-evaluate ContentView.body (S8).
+        .modifier(ScanWindowSubtitleModifier(model: model))
         .toolbar { toolbarContent }
+        .onAppear { model.markFirstFrameIfNeeded() }
         .task {
-            // Its own task: the scan and Mole's check below can take minutes, and the model
-            // figure is what makes the Debloat row worth noticing in the meantime.
+            // Its own task: the scan below can take a while, and the model figure is what
+            // makes the Debloat row worth noticing in the meantime.
             Task { await model.loadAppleIntelligenceBytes() }
             Task { await model.checkForUpdates() }
+            // Single mount discovery + volume info refresh (S11).
             model.refreshVolumes()
-            model.refreshVolume()
-            // Show the previous scan instantly when there is one. Only walk the disk when
-            // there is nothing to show — an empty window with a "Scan" button asks the user
-            // to confirm the one thing they opened the app to do, but a three-minute spinner
-            // over numbers that barely moved since yesterday is no better.
-            if await !model.loadCachedScan() {
-                await model.scan()
-            }
-            await model.loadMoleReport()
+            // The last Clean Up figure, read from disk. Mole itself is never run at launch.
+            model.cleanUp.loadCachedHeadline()
+            // Full Disk Access is settled before the first walk, so the scan does not stall
+            // behind a privacy prompt per protected folder.
+            await model.prepareForFirstScan()
+            // Fresh progressive scan on every launch; no full-tree cache (S1).
+            await model.scan()
         }
-        // A cleanup run deletes the very things the cached preview was counting, so the
-        // figure is re-taken once the sheet closes rather than left advertising space that
-        // has already been freed.
-        .sheet(isPresented: $model.showingMoleSheet, onDismiss: {
-            Task { await model.invalidateMoleReport() }
-        }) {
-            MoleCleanupSheet(model: model)
+        // Where people land after granting access in System Settings.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshFullDiskAccess()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            model.cleanUp.terminateForQuit()
+        }
+        // Announced once when a scan finishes, not on every progress tick.
+        .onChange(of: isScanning) { wasScanning, scanning in
+            guard wasScanning, !scanning, case .loaded(let result) = model.scanState else { return }
+            AccessibilityNotification.Announcement(
+                "Scan finished. \(result.root.size.formattedBytes) analyzed.").post()
         }
         .confirmationDialog(
             "Move to Trash?",
@@ -166,28 +219,6 @@ struct ContentView: View {
         }
     }
 
-    private var subtitle: String {
-        switch model.scanState {
-        case .loaded(let result):
-            // A background re-walk after a deletion. The figures on screen are already right
-            // about what was deleted, so this is a footnote rather than a spinner.
-            if model.isReconciling {
-                return "\(result.root.size.formattedBytes) · updating…"
-            }
-            // Say when the figure is stale rather than presenting cached numbers as live.
-            if let cachedAt = model.cachedAt {
-                let age = RelativeDateTimeFormatter()
-                age.unitsStyle = .abbreviated
-                return "\(result.root.size.formattedBytes) · scanned \(age.localizedString(for: cachedAt, relativeTo: Date()))"
-            }
-            return "\(result.root.size.formattedBytes) analyzed"
-        case .scanning(let progress):
-            return progress.map { "\($0.filesScanned.formatted()) files…" } ?? "Scanning…"
-        case .failed: return "Scan failed"
-        case .idle: return ""
-        }
-    }
-
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItem(placement: .navigation) {
@@ -224,24 +255,36 @@ struct ContentView: View {
                 Button("Refresh Disks") { model.refreshVolumes() }
             } label: {
                 Label(
-                    model.selectedVolume?.name ?? "Disk",
+                    model.volumeDisplayName,
                     systemImage: model.selectedVolume?.symbolName ?? "internaldrive")
             }
             .menuIndicator(.visible)
-            .accessibilityLabel("Choose which disk to analyze")
+            .help("Analyzing \(model.volumeDisplayName). Choose another disk.")
+            .accessibilityLabel("Choose which disk to analyze, currently \(model.volumeDisplayName)")
+            .disabled(isScanning)
         }
 
         ToolbarItem(placement: .primaryAction) {
-            Button {
-                Task {
-                    await model.scan()
-                    await model.loadMoleReport()
+            // Re-scan and Stop share a place, the way Safari's reload becomes stop while a
+            // page loads: one is only ever meaningful when the other is not.
+            if isScanning {
+                Button {
+                    model.cancelScan()
+                } label: {
+                    Label("Stop", systemImage: "xmark")
                 }
-            } label: {
-                Label("Re-scan", systemImage: "arrow.clockwise")
+                .help("Stop scanning (⌘.)")
+                .accessibilityLabel("Stop scanning")
+            } else {
+                Button {
+                    Task { await model.scan() }
+                } label: {
+                    Label("Re-scan", systemImage: "arrow.clockwise")
+                }
+                .help("Scan this disk again (⌘R)")
+                .accessibilityLabel("Re-scan this disk")
+                .disabled(model.cleanUp.isRunning)
             }
-            .accessibilityLabel("Re-scan this volume")
-            .disabled(isScanning)
         }
 
         // Separates the inspector toggle into its own glass capsule. It acts on the window's
@@ -254,7 +297,7 @@ struct ContentView: View {
 
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.9)) {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.9)) {
                         model.showsInspector.toggle()
                     }
                 } label: {
@@ -270,8 +313,19 @@ struct ContentView: View {
     }
 
     private var isScanning: Bool {
-        if case .scanning = model.scanState { return true }
-        return false
+        model.isScanning
+    }
+}
+
+/// Observes `model.windowSubtitle` in its own view-modifier scope so scan progress updates
+/// update the window subtitle without re-evaluating `ContentView.body` or `SplitShell`.
+private struct ScanWindowSubtitleModifier: ViewModifier {
+    let model: AppModel
+
+    func body(content: Content) -> some View {
+        let status = model.windowSubtitle
+        content.navigationSubtitle(
+            status.isEmpty ? model.volumeDisplayName : "\(model.volumeDisplayName) · \(status)")
     }
 }
 
@@ -285,13 +339,35 @@ struct SettingsView: View {
             Section("Appearance") {
                 Picker("Theme", selection: $appearance.mode) {
                     ForEach(AppearanceMode.allCases) { mode in
-                        Label(mode.label, systemImage: mode.symbolName).tag(mode)
+                        Text(mode.label).tag(mode)
                     }
                 }
-                .pickerStyle(.inline)
+                .pickerStyle(.segmented)
                 Text("The app icon follows the same setting.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            Section("Scan & Privacy") {
+                LabeledContent("Full Disk Access") {
+                    HStack(spacing: 6) {
+                        Image(systemName: accessSymbol)
+                            .foregroundStyle(accessColor)
+                            .accessibilityHidden(true)
+                        Text(accessText)
+                    }
+                }
+                if model.fullDiskAccess != .granted {
+                    HStack {
+                        Text("Without it, Mail, Messages, Safari and other protected folders are left out of the total.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("Open Privacy Settings…") { model.openFullDiskAccessSettings() }
+                    }
+                }
+                LabeledContent("Analyzing", value: model.volumeDisplayName)
             }
 
             Section("Updates") {
@@ -303,19 +379,38 @@ struct SettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             }
-
-            Section("Disk") {
-                LabeledContent("Analyzing", value: model.selectedVolume?.name ?? "—")
-                LabeledContent("Path", value: model.scanRoot)
-                Text(
-                    "Disker analyzes the data volume. The sealed system volume is a separate "
-                        + "~12 GB of macOS that cannot be modified or reclaimed."
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
         }
         .formStyle(.grouped)
-        .frame(width: 460, height: 500)
+        // Short enough to show whole, so it never scrolls. Sized to its content rather than a
+        // fixed height, which left an empty band once Full Disk Access was on and its help
+        // row went away.
+        .scrollDisabled(true)
+        .frame(width: 480)
+        .fixedSize(horizontal: false, vertical: true)
+        .onAppear { model.refreshFullDiskAccess() }
+    }
+
+    private var accessText: String {
+        switch model.fullDiskAccess {
+        case .granted: return "On"
+        case .denied: return "Off"
+        case .unknown: return "Couldn't check"
+        }
+    }
+
+    private var accessSymbol: String {
+        switch model.fullDiskAccess {
+        case .granted: return "checkmark.circle.fill"
+        case .denied: return "xmark.circle.fill"
+        case .unknown: return "questionmark.circle.fill"
+        }
+    }
+
+    private var accessColor: Color {
+        switch model.fullDiskAccess {
+        case .granted: return .green
+        case .denied: return .orange
+        case .unknown: return .secondary
+        }
     }
 }

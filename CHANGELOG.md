@@ -1,5 +1,47 @@
 # Changelog
 
+## v1.11 — 2026-12-22
+
+### Clean Up
+
+- The embedded terminal is gone. Clean, build folders, installers, uninstalling apps and
+  Optimize each have their own page: preview, review the list, confirm, then see what was done.
+- Installers and Uninstall Apps finish inside Disker. You tick what goes, and it moves to the
+  Trash, so you can put it back.
+- Steps that need an administrator use macOS's own password prompt. Disker never sees the
+  password.
+- Clean and build folders are still deleted permanently, and Clean also empties your Trash unless
+  you protect it. The confirmation now says so every time.
+- A run is tied to the preview you reviewed. If the preview is too old, or your settings changed
+  since, Disker asks you to preview again.
+- You can protect a location from the review list, and edit Mole's protected locations and
+  project folders in Disker.
+- Quitting while Mole is cleaning asks first.
+- Stop also closes the password prompt and interrupts Homebrew.
+
+### Speed
+
+- Disker no longer opens to a saved scan. It scans fresh each time, and the chart fills in while
+  the scan runs. Deleting is off until the scan finishes.
+- The scanner, recommendations and chart were reworked to do less, and deleting something
+  re-measures only the folder it was in.
+- Mole no longer runs when Disker opens.
+
+### Look and motion
+
+- Clean Up's tools and actions float on Liquid Glass, and the highlight glides to the tool you
+  choose. Changing section settles in the same way.
+- Moving between folders expands the new rings outward from the centre, and the centre grows
+  under the pointer.
+- Largest Items in the inspector can be selected, opened and right-clicked.
+- Reduce Motion turns the new page, tab and chart transitions off.
+
+### Safer suggestions
+
+- Folders with common names such as `target`, `venv` and `Pods` are suggested only
+  when a project file sits beside them.
+- Xcode archives and user data are never suggested.
+
 ## v1.10 — 2026-12-21
 
 ### Debloat macOS

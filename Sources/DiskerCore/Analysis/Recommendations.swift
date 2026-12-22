@@ -1,7 +1,11 @@
+import Darwin
 import Foundation
+import os
 
 public struct Recommendation: Sendable, Identifiable {
-    public let id = UUID()
+    /// Deterministic ID derived from family + normalized path so SwiftUI rows preserve
+    /// identity across re-analysis passes.
+    public let id: UUID
     public let title: String
     public let detail: String
     public let path: String
@@ -13,21 +17,18 @@ public struct Recommendation: Sendable, Identifiable {
     /// What kind of thing this is, which is what lets several of them collapse into one row.
     public let family: Family
 
-    /// Location with the home directory abbreviated to `~`.
-    ///
-    /// Needed because titles collide constantly in practice — a real scan turned up three
-    /// separate "node_modules in frontend" entries. Without the location there is no way to
-    /// tell which one is about to be deleted.
-    ///
-    /// Stored rather than computed: a full scan produces well over a thousand of these, and
-    /// as a computed property it re-ran `NSHomeDirectory()` plus string manipulation for
-    /// every row on every render pass.
+    /// Location with `/System/Volumes/Data` normalized away and the home directory
+    /// abbreviated to `~`.
     public let displayPath: String
+
+    private static let processHome = NSHomeDirectory()
 
     init(
         title: String, detail: String, path: String, size: UInt64,
-        tier: Tier, symbolName: String, family: Family, action: Action = .moveToTrash
+        tier: Tier, symbolName: String, family: Family, action: Action = .moveToTrash,
+        home: String = Recommendation.processHome
     ) {
+        self.id = Self.stableID(familyKey: family.key, path: path)
         self.family = family
         self.title = title
         self.detail = detail
@@ -36,11 +37,60 @@ public struct Recommendation: Sendable, Identifiable {
         self.tier = tier
         self.symbolName = symbolName
         self.action = action
+        self.displayPath = Self.makeDisplayPath(for: path, home: home)
+    }
 
-        let home = NSHomeDirectory()
-        let parent = (path as NSString).deletingLastPathComponent
-        self.displayPath =
-            parent.hasPrefix(home) ? "~" + parent.dropFirst(home.count) : parent
+    /// Normalizes `/System/Volumes/Data` before abbreviating `home` to `~`.
+    static func makeDisplayPath(for path: String, home: String = processHome) -> String {
+        let normalized = SafetyPolicy.normalized(path)
+        let parent = (normalized as NSString).deletingLastPathComponent
+        if parent == home {
+            return "~"
+        }
+        if parent.hasPrefix(home),
+            let next = parent.index(
+                parent.startIndex, offsetBy: home.count, limitedBy: parent.endIndex),
+            next < parent.endIndex,
+            parent[next] == "/"
+        {
+            return "~" + parent[next...]
+        }
+        return parent
+    }
+
+    /// Deterministic 128-bit UUID derived from `(familyKey, normalizedPath)`.
+    private static func stableID(familyKey: String, path: String) -> UUID {
+        let key = "\(familyKey)\0\(SafetyPolicy.normalized(path))"
+        var h1: UInt64 = 0xcbf29ce484222325
+        var h2: UInt64 = 0x84222325cbf29ce4
+        for byte in key.utf8 {
+            h1 ^= UInt64(byte)
+            h1 &*= 0x100000001b3
+            h2 ^= UInt64(byte) &+ 0x9e3779b97f4a7c15
+            h2 = (h2 << 13) | (h2 >> 51)
+            h2 &*= 0xbf58476d1ce4e5b9
+        }
+        var bytes = (
+            UInt8(truncatingIfNeeded: h1 >> 56),
+            UInt8(truncatingIfNeeded: h1 >> 48),
+            UInt8(truncatingIfNeeded: h1 >> 40),
+            UInt8(truncatingIfNeeded: h1 >> 32),
+            UInt8(truncatingIfNeeded: h1 >> 24),
+            UInt8(truncatingIfNeeded: h1 >> 16),
+            (UInt8(truncatingIfNeeded: h1 >> 8) & 0x0f) | 0x50,
+            UInt8(truncatingIfNeeded: h1),
+            (UInt8(truncatingIfNeeded: h2 >> 56) & 0x3f) | 0x80,
+            UInt8(truncatingIfNeeded: h2 >> 48),
+            UInt8(truncatingIfNeeded: h2 >> 40),
+            UInt8(truncatingIfNeeded: h2 >> 32),
+            UInt8(truncatingIfNeeded: h2 >> 24),
+            UInt8(truncatingIfNeeded: h2 >> 16),
+            UInt8(truncatingIfNeeded: h2 >> 8),
+            UInt8(truncatingIfNeeded: h2)
+        )
+        return withUnsafePointer(to: &bytes) { ptr in
+            UUID(uuid: ptr.pointee)
+        }
     }
 
     /// Returns a copy at a different tier, used when a match is real but riskier than the
@@ -51,27 +101,10 @@ public struct Recommendation: Sendable, Identifiable {
             tier: tier, symbolName: symbolName, family: family, action: action)
     }
 
-    /// What a suggestion *is*, as opposed to where it was found.
-    ///
-    /// A real developer's disk turns up the same artefact over and over: fifteen
-    /// `node_modules`, four virtual environments, three `.next` directories. Listed one per
-    /// row they bury everything else, and no single row is worth acting on — the interesting
-    /// figure is what all the `node_modules` come to together. Two suggestions share a family
-    /// when they are the same kind of thing, whatever project or app they belong to.
-    ///
-    /// Deliberately not a fixed enum of dev tools. Grouping is a property of the list, not of
-    /// software development: any rule that can name its output gets the same treatment, which
-    /// is what keeps the mechanism useful for the caches a photographer or a video editor
-    /// accumulates rather than only for build output.
     public struct Family: Hashable, Sendable {
-        /// Identical keys are the same kind of thing. Two spellings of one idea share a key,
-        /// so `.venv` and `venv` collapse together rather than making two groups of one.
         public let key: String
-        /// What to call several of them at once, without a count: "Python virtual environments".
         public let plural: String
-        /// What the count is a count *of*: "projects", "places".
         public let scope: String
-        /// Whether the members are folders scattered around the disk or loose items.
         public let phrasing: Phrasing
 
         public init(key: String, plural: String, scope: String, phrasing: Phrasing = .scattered) {
@@ -81,9 +114,6 @@ public struct Recommendation: Sendable, Identifiable {
             self.phrasing = phrasing
         }
 
-        /// A family of folders reads by where they are; a family of files reads by how many
-        /// there are. "Large files you have not opened across 3 files" was the sentence that
-        /// made the distinction necessary.
         public enum Phrasing: Sendable, Hashable {
             /// "node_modules across 14 projects"
             case scattered
@@ -91,7 +121,6 @@ public struct Recommendation: Sendable, Identifiable {
             case counted
         }
 
-        /// How the group's row reads once there are several of them.
         public func groupTitle(count: Int) -> String {
             switch phrasing {
             case .scattered: return "\(plural) across \(count) \(scope)"
@@ -107,8 +136,6 @@ public struct Recommendation: Sendable, Identifiable {
             key: "stale-files", plural: "large files you have not opened in months",
             scope: "files", phrasing: .counted)
 
-        /// The family for a directory of regenerable output, named after the directory itself
-        /// so the row says the word the user would recognise.
         public static func directory(named name: String) -> Family {
             if let known = knownDirectories[name] { return known }
             return Family(key: name, plural: name, scope: "places")
@@ -127,9 +154,6 @@ public struct Recommendation: Sendable, Identifiable {
                 ("target", Family(key: "target", plural: "Rust and Maven build folders", scope: "projects")),
                 ("Pods", Family(key: "Pods", plural: "CocoaPods folders", scope: "projects")),
                 ("DerivedData", Family(key: "DerivedData", plural: "DerivedData folders", scope: "places")),
-                // "places", not "projects": a virtual environment alone can hold hundreds of
-                // __pycache__ directories, and calling those projects would be a lie about
-                // where the space went.
                 ("__pycache__", Family(key: "__pycache__", plural: "Python bytecode caches", scope: "places")),
                 (".pytest_cache", Family(key: ".pytest_cache", plural: "pytest caches", scope: "places")),
                 (".mypy_cache", Family(key: ".mypy_cache", plural: "mypy caches", scope: "places")),
@@ -140,33 +164,14 @@ public struct Recommendation: Sendable, Identifiable {
         }()
     }
 
-    /// How a suggestion is carried out.
-    ///
-    /// Not every suggestion is a move to the Trash, and one of them cannot be: the Trash
-    /// itself. `FileManager.trashItem` refuses to put the Trash inside the Trash, so the
-    /// "Empty the Trash" row failed with "Trash couldn't be moved to the trash" every time
-    /// it was clicked. Emptying is a different operation on a different
-    /// target — the *contents* of that folder, deleted outright — so it is modelled as one
-    /// rather than bolted onto the deletion path.
     public enum Action: Sendable {
-        /// Reversible: the item goes to the Trash and ⌘Z brings it back.
         case moveToTrash
-        /// Irreversible: everything inside the folder is deleted for good. Confirmed
-        /// separately, and never registered with the UndoManager, because nothing can put
-        /// it back.
         case emptyTrash
     }
 
-    /// How much scrutiny an item deserves before deletion.
-    ///
-    /// Nothing is ever removed automatically regardless of tier — the tier decides how the
-    /// UI presents it, not whether Disker acts on it.
     public enum Tier: Int, Sendable, Comparable {
-        /// Regenerated on demand. Removing it costs time, never data.
         case safe = 0
-        /// Probably unwanted, but it is the user's own content and only they can say.
         case review = 1
-        /// Worth knowing about; no action implied.
         case informational = 2
 
         public static func < (lhs: Tier, rhs: Tier) -> Bool { lhs.rawValue < rhs.rawValue }
@@ -181,19 +186,9 @@ public struct Recommendation: Sendable, Identifiable {
     }
 }
 
-/// Derives cleanup suggestions from an already-scanned tree.
-///
-/// Works entirely from the in-memory tree rather than re-walking the disk, so producing
-/// suggestions costs nothing on top of the scan the user already waited for.
-/// Recommendations grouped by tier, with totals, computed once.
-///
-/// The view used to derive this on every body evaluation — filtering the whole list per tier
-/// and summing it again each time. With over a thousand entries that ran constantly, including
-/// on every mouse move.
 public struct RecommendationGroup: Sendable, Identifiable {
     public let tier: Recommendation.Tier
     public let items: [Recommendation]
-    /// What the list actually draws: single suggestions and collapsed families, largest first.
     public let entries: [RecommendationEntry]
     public let totalSize: UInt64
 
@@ -206,11 +201,6 @@ public struct RecommendationGroup: Sendable, Identifiable {
         self.entries = Self.entries(for: items, tier: tier)
     }
 
-    /// How many of one kind it takes before they collapse into a single row.
-    ///
-    /// Three, not two. A group costs a click to open, so replacing two rows with one row that
-    /// hides two is not a saving; by three it is, and by fifteen it is the difference between
-    /// a list you can read and the one this replaced.
     public static let clusterThreshold = 3
 
     private static func entries(
@@ -226,9 +216,6 @@ public struct RecommendationGroup: Sendable, Identifiable {
         var entries: [RecommendationEntry] = []
         for family in order {
             let members = byFamily[family] ?? []
-            // Only reversible suggestions collapse. Acting on a group acts on every member at
-            // once, and offering that for the one action with no undo behind it would be a
-            // bulk permanent delete a single click away.
             let clusterable = members.allSatisfy { $0.action == .moveToTrash }
             guard members.count >= clusterThreshold, clusterable else {
                 entries.append(contentsOf: members.map { .single($0) })
@@ -252,8 +239,6 @@ public struct RecommendationGroup: Sendable, Identifiable {
     }
 }
 
-/// One row of the recommendations list: either a suggestion on its own, or a family of them
-/// collapsed behind a single row that can be expanded.
 public enum RecommendationEntry: Sendable, Identifiable {
     case single(Recommendation)
     case cluster(RecommendationCluster)
@@ -265,8 +250,6 @@ public enum RecommendationEntry: Sendable, Identifiable {
         }
     }
 
-    /// What the row is sorted by, so a family of fifteen small folders can outrank a single
-    /// large one when their total says it should.
     public var size: UInt64 {
         switch self {
         case .single(let item): return item.size
@@ -275,33 +258,18 @@ public enum RecommendationEntry: Sendable, Identifiable {
     }
 }
 
-/// Several suggestions of one kind, shown as one row.
 public struct RecommendationCluster: Sendable, Identifiable {
     public let tier: Recommendation.Tier
     public let family: Recommendation.Family
-    /// Largest first, which is also the order the expanded rows appear in.
     public let items: [Recommendation]
     public let totalSize: UInt64
 
-    /// Stable across rebuilds of the list, so an expanded group stays expanded when the tree
-    /// changes underneath it. Deliberately not the members' ids, which are fresh UUIDs on
-    /// every analysis pass.
     public var id: String { "\(tier.rawValue):\(family.key)" }
-
     public var title: String { family.groupTitle(count: items.count) }
-    /// Every member of a family carries the same rationale, so the first one speaks for all.
     public var detail: String { items.first?.detail ?? "" }
     public var symbolName: String { items.first?.symbolName ?? "folder.fill" }
-
-    /// The largest member, named. It is the one worth looking at first, and it tells the user
-    /// what sort of place these were found in without expanding the group.
     public var largest: Recommendation? { items.first }
 
-    /// What to call the largest member on the group's second line.
-    ///
-    /// For folders that is the project containing it, not the suggestion's own title: those
-    /// titles already read "node_modules in meta-automation", so using one here produced
-    /// "largest 552.1 MB in node_modules in meta-automation". For loose files it is the file.
     public var largestLabel: String? {
         guard let largest else { return nil }
         switch family.phrasing {
@@ -322,13 +290,100 @@ public struct RecommendationCluster: Sendable, Identifiable {
 
 public enum RecommendationEngine {
 
+    private static let perfLog = Logger(subsystem: "dev.disker.Disker", category: "Performance")
+    private static let signposter = OSSignposter(logger: perfLog)
+
+    /// Minimum size for cache / build-artifact directory suggestions. Keeps hundreds of
+    /// tiny 4 KB `__pycache__` and `.pytest_cache` directories out of the list.
+    public static let minimumDirectoryRecommendationSize: UInt64 = 1_000_000  // 1 MB
+
     /// Build artefacts and caches that any competent toolchain will recreate.
+    ///
     /// Matched on exact directory name, and never descended into — the interesting unit is
     /// "this node_modules is 400 MB", not the twelve thousand files inside it.
     private static let regenerableDirectories: Set<String> = [
         "node_modules", "DerivedData", ".build", "__pycache__", ".venv", "venv",
         ".gradle", ".next", ".nuxt", "Pods", ".tox", ".pytest_cache", ".mypy_cache",
         "target",  // Rust and Maven
+    ]
+
+    /// Direct children of `Library/Developer/Xcode` that Xcode rebuilds or re-downloads on
+    /// demand.
+    ///
+    /// Strict allowlist on purpose: `Archives` holds signed release builds and dSYMs you
+    /// cannot recreate, and `UserData` holds custom key bindings, themes, code snippets and
+    /// breakpoints. Never match unknown children under `Library/Developer/Xcode`.
+    private static let regenerableXcodeDirectories: Set<String> = [
+        "DerivedData",
+        "iOS DeviceSupport",
+        "watchOS DeviceSupport",
+        "tvOS DeviceSupport",
+        "visionOS DeviceSupport",
+        "Products",
+        "Caches",
+    ]
+
+    /// Rules requiring sibling or interior project markers before a generic directory name
+    /// can be suggested. Prevents matching unrelated folders named `target`, `Pods`, `venv`, etc.
+    private struct MarkerRule {
+        let parentExact: Set<String>
+        let parentSuffixes: [String]
+        let childExact: Set<String>
+    }
+
+    private static let markerRules: [String: MarkerRule] = [
+        "target": MarkerRule(
+            parentExact: ["Cargo.toml", "pom.xml", "build.sbt", "build.gradle", "build.gradle.kts", "mvnw"],
+            parentSuffixes: [],
+            childExact: []
+        ),
+        "Pods": MarkerRule(
+            parentExact: ["Podfile", "Podfile.lock"],
+            parentSuffixes: [".xcodeproj", ".xcworkspace", ".podspec"],
+            childExact: []
+        ),
+        "venv": MarkerRule(
+            parentExact: [
+                "pyproject.toml", "requirements.txt", "setup.py", "setup.cfg",
+                "Pipfile", "poetry.lock", "uv.lock", "environment.yml",
+            ],
+            parentSuffixes: [],
+            childExact: ["pyvenv.cfg"]
+        ),
+        ".venv": MarkerRule(
+            parentExact: [
+                "pyproject.toml", "requirements.txt", "setup.py", "setup.cfg",
+                "Pipfile", "poetry.lock", "uv.lock", "environment.yml",
+            ],
+            parentSuffixes: [],
+            childExact: ["pyvenv.cfg"]
+        ),
+        ".build": MarkerRule(
+            parentExact: ["Package.swift", "Package.resolved", "Makefile", "CMakeLists.txt"],
+            parentSuffixes: [".xcodeproj"],
+            childExact: ["workspace-state.json", "debug", "release", "checkouts"]
+        ),
+        ".next": MarkerRule(
+            parentExact: ["package.json", "next.config.js", "next.config.mjs", "next.config.ts"],
+            parentSuffixes: [],
+            childExact: ["BUILD_ID", "cache", "server", "static"]
+        ),
+        ".nuxt": MarkerRule(
+            parentExact: ["package.json", "nuxt.config.ts", "nuxt.config.js"],
+            parentSuffixes: [],
+            childExact: ["tsconfig.json", "dist"]
+        ),
+        ".tox": MarkerRule(
+            parentExact: ["tox.ini", "pyproject.toml", "setup.cfg"],
+            parentSuffixes: [],
+            childExact: []
+        ),
+    ]
+
+    /// Caches/environments that regenerate but are ambiguous or disruptive enough to belong
+    /// in "Review first" rather than "Safe to remove".
+    private static let reviewOnlyDirectories: Set<String> = [
+        ".venv", "venv", ".tox", ".gradle",
     ]
 
     /// Directory suffixes that mark a macOS bundle.
@@ -346,8 +401,14 @@ public enum RecommendationEngine {
     ]
 
     static func isBundle(_ name: String) -> Bool {
-        let ext = (name as NSString).pathExtension
-        return !ext.isEmpty && bundleExtensions.contains(ext)
+        // Fast reject: ~95% of directory names contain no dot at all.
+        guard let dot = name.utf8.lastIndex(of: UInt8(ascii: ".")), dot != name.utf8.startIndex else {
+            return false
+        }
+        let extStart = name.utf8.index(after: dot)
+        guard extStart < name.utf8.endIndex else { return false }
+        let ext = String(name[extStart...])
+        return bundleExtensions.contains(ext)
     }
 
     private static let largeFileThreshold: UInt64 = 1_000_000_000  // 1 GB
@@ -359,8 +420,28 @@ public enum RecommendationEngine {
         now: Date = Date(),
         policy: SafetyPolicy = SafetyPolicy.loadingMoleWhitelist()
     ) -> [Recommendation] {
+        let started = ContinuousClock.now
+        let signpostID = signposter.makeSignpostID()
+        let signpostState = signposter.beginInterval("RecommendationAnalyze", id: signpostID)
         var found: [Recommendation] = []
-        let rootPath = result.rootPath
+        defer {
+            signposter.endInterval("RecommendationAnalyze", signpostState)
+            let elapsed = ContinuousClock.now - started
+            let ms = Int(elapsed.components.seconds) * 1000
+                + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
+            perfLog.info("RecommendationAnalyze complete count=\(found.count) duration_ms=\(ms)")
+        }
+
+        let rawRoot = result.rootPath == "/" ? "" : result.rootPath
+        let normalizedRootBase = SafetyPolicy.normalized(result.rootPath)
+        let normRoot = normalizedRootBase == "/" ? "" : normalizedRootBase
+
+        // If the scan root itself (or any ancestor of it) is already excluded, nothing beneath
+        // it may be recommended — checking once up front keeps top-down `checkAncestors: false`
+        // sound even when `result.rootPath` is not `/`.
+        if !normRoot.isEmpty, policy.isExcludedOrHasExcludedAncestor(normRoot) {
+            return []
+        }
 
         /// The only way onto `found`.
         ///
@@ -371,15 +452,24 @@ public enum RecommendationEngine {
         /// were spared only because traversal happened to stop above them. Protection by
         /// accident is not protection.
         func emit(_ recommendation: Recommendation) {
-            let path = recommendation.path
-            guard !policy.isExcluded(path), !policy.containsProtectedContent(path) else { return }
+            let normPath = SafetyPolicy.normalized(recommendation.path)
+            guard !policy.isExcludedNormalized(normPath),
+                !policy.containsProtectedContentNormalized(normPath)
+            else { return }
             found.append(recommendation)
         }
 
-        func walk(_ node: FileNode, components: [String]) {
-            let path = ([rootPath] + components).joined(separator: "/")
-                .replacingOccurrences(of: "//", with: "/")
+        // Reusable path component stack avoids allocating a new `[String]` per directory.
+        var components: [String] = []
+        components.reserveCapacity(32)
 
+        func walk(
+            _ node: FileNode,
+            parent: FileNode,
+            parentPath: String,
+            path: String,
+            normalizedPath: String
+        ) {
             if node.isDirectory {
                 // Stop at bundle boundaries. Everything below belongs to an installed
                 // application, not to the user's projects, and removing any of it breaks
@@ -397,15 +487,38 @@ public enum RecommendationEngine {
                     return
                 }
 
-                // Installed software and anything the user told Mole to protect. Descending
-                // is pointless too — nothing beneath a global install root is build output.
-                if policy.isExcluded(path) { return }
+                // Installed software, system volumes, and anything the user told Mole to
+                // protect. Descending is pointless too — nothing beneath a global install
+                // root is build output. Top-down walk stops at the first excluded directory,
+                // so ancestors have already been checked (`checkAncestors: false`).
+                if policy.isExcludedNormalized(normalizedPath, checkAncestors: false) { return }
+
+                // Xcode's irreplaceable folders (Archives with signed builds and dSYMs,
+                // UserData with snippets and key bindings) and any child not on the
+                // regenerable allowlist are closed as whole subtrees. Declining to offer the
+                // folder itself is not enough: the stale-file and generic rules would still
+                // reach a large .xcarchive payload inside it.
+                let depth = components.count
+                if depth >= 4,
+                    components[depth - 4] == "Library",
+                    components[depth - 3] == "Developer",
+                    components[depth - 2] == "Xcode",
+                    !regenerableXcodeDirectories.contains(components[depth - 1])
+                {
+                    return
+                }
 
                 // Holds something protected, so it cannot be offered as a whole — but keep
                 // walking, since unprotected artifacts may still sit inside it.
-                if policy.containsProtectedContent(path) {
+                if policy.containsProtectedContentNormalized(normalizedPath) {
                     for child in node.children {
-                        walk(child, components: components + [child.name])
+                        let childPath = path + "/" + child.name
+                        let childNorm = normalizedPath + "/" + child.name
+                        components.append(child.name)
+                        walk(
+                            child, parent: node, parentPath: path,
+                            path: childPath, normalizedPath: childNorm)
+                        components.removeLast()
                     }
                     return
                 }
@@ -422,15 +535,24 @@ public enum RecommendationEngine {
                 }
                 if !siblings.claimed.isEmpty {
                     for child in node.children where !siblings.claimed.contains(child.name) {
-                        walk(child, components: components + [child.name])
+                        let childPath = path + "/" + child.name
+                        let childNorm = normalizedPath + "/" + child.name
+                        components.append(child.name)
+                        walk(
+                            child, parent: node, parentPath: path,
+                            path: childPath, normalizedPath: childNorm)
+                        components.removeLast()
                     }
                     return
                 }
 
-                if var match = classifyDirectory(node, components: components, path: path, now: now) {
+                if var match = classifyDirectory(
+                    node, parent: parent, parentPath: parentPath,
+                    components: components, path: path, now: now)
+                {
                     // Regenerable, but removing it breaks a working tool until it can
                     // re-download. That is not what "safe" should promise.
-                    if policy.isToolRuntime(path), match.tier == .safe {
+                    if policy.isToolRuntimeNormalized(normalizedPath), match.tier == .safe {
                         match = match.reclassified(
                             as: .review,
                             detail: "Cache for an installed tool — it will re-download this, "
@@ -441,16 +563,32 @@ public enum RecommendationEngine {
                     // would otherwise generate hundreds of redundant suggestions.
                     return
                 }
+
                 for child in node.children {
-                    walk(child, components: components + [child.name])
+                    let childPath = path + "/" + child.name
+                    let childNorm = normalizedPath + "/" + child.name
+                    components.append(child.name)
+                    walk(
+                        child, parent: node, parentPath: path,
+                        path: childPath, normalizedPath: childNorm)
+                    components.removeLast()
                 }
-            } else if let match = classifyFile(node, path: path, components: components, now: now) {
+            } else if node.size >= largeFileThreshold,
+                let match = classifyFile(node, path: path, components: components, now: now)
+            {
                 emit(match)
             }
         }
 
+        let rootParentPath = result.rootPath
         for child in result.root.children {
-            walk(child, components: [child.name])
+            let childPath = rawRoot + "/" + child.name
+            let childNorm = normRoot + "/" + child.name
+            components.append(child.name)
+            walk(
+                child, parent: result.root, parentPath: rootParentPath,
+                path: childPath, normalizedPath: childNorm)
+            components.removeLast()
         }
 
         // Largest first within each tier, so the most valuable action is always on top.
@@ -477,9 +615,10 @@ public enum RecommendationEngine {
     /// Trashing files inside a library the app currently has open can also corrupt it, which
     /// the detail says out loud since Disker cannot tell whether the app is running.
     static func bundleRules(_ node: FileNode, path: String) -> [Recommendation] {
-        switch (node.name as NSString).pathExtension {
+        guard let dot = node.name.utf8.lastIndex(of: UInt8(ascii: ".")) else { return [] }
+        let ext = node.name[node.name.utf8.index(after: dot)...]
+        switch ext {
         case "fcpbundle":
-            // Depth 2: each child of the library is an event, and the caches sit inside it.
             return node.children.flatMap { event in
                 event.children.filter {
                     $0.name == "Render Files" || $0.name == "Analysis Files"
@@ -498,8 +637,6 @@ public enum RecommendationEngine {
                 }
             }
         case "logicx":
-            // Depth 1. Audio Files, Bounces and Project File Backups are siblings of this and
-            // none of them regenerate: recordings, finished mixes, and the recovery chain.
             return node.children.filter { $0.name == "Freeze Files" && $0.size > 0 }
                 .map { freeze in
                     Recommendation(
@@ -518,20 +655,11 @@ public enum RecommendationEngine {
     }
 
     /// Rules that compare a directory's children against each other.
-    ///
-    /// `classifyDirectory` sees one node and answers yes or no about it. These rules cannot:
-    /// deciding that a browser extension's `13.38.2.0_0` is dead requires seeing that
-    /// `13.41.0.0_0` sits beside it. The hook returns the suggestions it wants plus the names
-    /// it has spoken for, and only ever suggests the members that are stale — never the whole
-    /// set with a note about what survives. If the rule emits four of six snapshots, then four
-    /// is what every count in the app means, which is the honest number.
-    ///
-    /// `VersionOrder.superseded` carries two invariants for the version-shaped rules: a set of
-    /// one yields nothing, so the only copy of something is never proposed, and one sibling
-    /// that fails to parse silences the whole set.
     static func classifySiblingSets(
         in node: FileNode, components: [String], path: String, now: Date
     ) -> (matches: [Recommendation], claimed: Set<String>) {
+        guard !node.children.isEmpty else { return ([], []) }
+
         if let match = chromiumExtensionVersions(in: node, components: components, path: path) {
             return match
         }
@@ -547,26 +675,19 @@ public enum RecommendationEngine {
         if let match = arcSidebarSnapshots(in: node, components: components, path: path) {
             return match
         }
-        if let match = unityProject(in: node, path: path) { return match }
-        if let match = unrealProject(in: node, path: path) { return match }
+        if let match = gameEngineProject(in: node, path: path) {
+            return match
+        }
         return ([], [])
     }
 
-    /// Chromium unpacks each extension into a version-named directory and is supposed to
-    /// remove the old one on update. It frequently does not, especially after a force-quit,
-    /// and only the highest version is ever loaded.
-    ///
-    /// Fires at the extension-id directory, and the anchor is the whole Chromium profile
-    /// shape: `<browser>/User Data/<Profile>/Extensions/<id>`. A parent named `Extensions` on
-    /// its own is not enough — `~/project/Extensions/widget/{1.0,2.0}` is somebody's own
-    /// versioned folder, and this rule would have offered `1.0` as safe to delete.
     private static func chromiumExtensionVersions(
         in node: FileNode, components: [String], path: String
     ) -> (matches: [Recommendation], claimed: Set<String>)? {
-        // …/User Data/<Profile>/Extensions/<extension id>
-        guard components.count >= 4,
-            components.suffix(4).first == "User Data",
-            components.dropLast().last == "Extensions",
+        let count = components.count
+        guard count >= 4,
+            components[count - 4] == "User Data",
+            components[count - 2] == "Extensions",
             let stale = VersionOrder.superseded(among: node.children.map(\.name))
         else { return nil }
 
@@ -586,22 +707,17 @@ public enum RecommendationEngine {
         return matches.isEmpty ? nil : (matches, Set(node.children.map(\.name)))
     }
 
-    /// Gradle keeps a separate cache tree per Gradle version, so upgrading one project's
-    /// wrapper leaves the previous version's multi-gigabyte directory untouched forever.
-    ///
-    /// Ordered by access time rather than by version number: the newest Gradle is not
-    /// necessarily the one still in use, and a build that ran yesterday against 8.13 is what
-    /// matters. An unknown access time keeps the directory, following the same rule the stale
-    /// file logic uses — `nil` means unknown, never old.
     private static func gradleVersionCaches(
         in node: FileNode, components: [String], path: String
     ) -> (matches: [Recommendation], claimed: Set<String>)? {
-        guard node.name == "caches", components.suffix(2).first == ".gradle" else { return nil }
+        guard node.name == "caches",
+            components.count >= 2,
+            components[components.count - 2] == ".gradle"
+        else { return nil }
 
         let versions = node.children.filter { VersionOrder.parse($0.name) != nil }
         guard versions.count >= 2 else { return nil }
 
-        // Whichever version was used most recently is the live one.
         guard let newest = versions.compactMap(\.accessTime).max() else { return nil }
         let stale = versions.filter { child in
             guard let accessed = child.accessTime else { return false }
@@ -623,27 +739,15 @@ public enum RecommendationEngine {
         return (matches, Set(versions.map(\.name)))
     }
 
-    /// One directory per Android build-tools release or platform API level, added on every SDK
-    /// update and never pruned.
-    ///
-    /// The two shapes are named differently: build-tools directories are bare versions like
-    /// `36.0.0`, while platforms are `android-36`. The prefix is stripped before comparing,
-    /// and a name that does not fit its directory's shape silences the whole set — which is
-    /// what happens to a preview platform such as `android-TiramisuPrivacySandbox`, since
-    /// there is no sane place to order it against a number.
-    ///
-    /// Review rather than safe: a project's `build.gradle` can pin an exact version, and
-    /// nothing in a directory name says which versions are pinned.
     private static func androidBuildToolVersions(
         in node: FileNode, components: [String], path: String
     ) -> (matches: [Recommendation], claimed: Set<String>)? {
         let isPlatforms = node.name == "platforms"
         guard node.name == "build-tools" || isPlatforms,
-            components.dropLast().last == "sdk" || components.dropLast().last == "Sdk"
+            components.count >= 2,
+            components[components.count - 2] == "sdk" || components[components.count - 2] == "Sdk"
         else { return nil }
 
-        // `android-36` orders as 36; anything else in a platforms directory does not order at
-        // all, and `superseded` turns one unparseable entry into silence for the set.
         let prefix = "android-"
         let versions: [String: String] = node.children.reduce(into: [:]) { table, child in
             let version =
@@ -675,18 +779,6 @@ public enum RecommendationEngine {
         return matches.isEmpty ? nil : (matches, Set(node.children.map(\.name)))
     }
 
-    /// Self-updating apps that unpack each build into a version-named directory beside the
-    /// previous one, launch the newest, and never remove the old.
-    ///
-    /// Named apps only. The first version of this matched *any* directory under Application
-    /// Support whose children were all version-shaped, which is a shape rather than a layout:
-    /// versioned backups, per-release document stores and database directories look identical
-    /// from the outside, and nothing about the shape proves the app ignores the older ones.
-    /// Being right about Discord is not evidence about the next app that happens to store
-    /// `1.0` and `2.0` side by side.
-    ///
-    /// The bar for adding a name here is knowing that the app launches the newest build and
-    /// keeps the rest as dead weight.
     private static let selfUpdatingAppDirectories: Set<String> = [
         "discord", "discordcanary", "discordptb", "discorddevelopment",
     ]
@@ -694,9 +786,10 @@ public enum RecommendationEngine {
     private static func appVersionDirectories(
         in node: FileNode, components: [String], path: String
     ) -> (matches: [Recommendation], claimed: Set<String>)? {
-        guard components.dropLast().last == "Application Support",
-            selfUpdatingAppDirectories.contains(node.name.lowercased()),
+        guard components.count >= 2,
+            components[components.count - 2] == "Application Support",
             node.children.count >= 2,
+            selfUpdatingAppDirectories.contains(node.name.lowercased()),
             let stale = VersionOrder.superseded(among: node.children.map(\.name))
         else { return nil }
 
@@ -715,24 +808,18 @@ public enum RecommendationEngine {
         return matches.isEmpty ? nil : (matches, Set(node.children.map(\.name)))
     }
 
-    /// Arc snapshots its whole tab and space layout to a timestamped file on every significant
-    /// change and never prunes them. The live file is the one *without* a timestamp, which is
-    /// why this matches on the timestamp rather than on a `StorableSidebar*` glob.
-    ///
-    /// Keeps the newest few as a hedge: these are the only record of a space deleted months
-    /// ago, and recovering one means hand-editing JSON, so the cost of keeping three is a few
-    /// megabytes and the cost of keeping none is occasionally total.
     private static func arcSidebarSnapshots(
         in node: FileNode, components: [String], path: String
     ) -> (matches: [Recommendation], claimed: Set<String>)? {
-        guard node.name == "Arc", components.dropLast().last == "Application Support"
+        guard node.name == "Arc",
+            components.count >= 2,
+            components[components.count - 2] == "Application Support"
         else { return nil }
 
         let snapshots = node.children.filter {
             $0.name.hasPrefix("StorableSidebar.") && $0.name.hasSuffix(".json")
                 && $0.name != "StorableSidebar.json"
         }
-        // Timestamped names sort chronologically as text, which is what the format is for.
         let stale = snapshots.sorted { $0.name > $1.name }.dropFirst(3)
         guard stale.count >= 2 else { return nil }
 
@@ -747,75 +834,138 @@ public enum RecommendationEngine {
                     key: "arc-sidebar-snapshots", plural: "old Arc sidebar snapshots",
                     scope: "files", phrasing: .counted))
         }
-        // Only the snapshots are spoken for; the rest of Arc's directory is still walked.
         return (matches, Set(snapshots.map(\.name)))
     }
 
-    /// Unity rebuilds `Library` entirely from `Assets` and `ProjectSettings`, so it is pure
-    /// derived data — and `Library` is also the name of the single most important directory in
-    /// a macOS home folder.
-    ///
-    /// The sibling test is what separates those two, and it is not optional: `Assets` *and*
-    /// `ProjectSettings` must both sit beside it. That signature belongs to Unity and to
-    /// nothing else, and `~/Library` has neither. Handled here rather than in
-    /// `classifyDirectory` because the evidence lives in the parent's other children.
-    private static func unityProject(
+    /// Single-pass, zero-allocation check for Unity (`Assets` + `ProjectSettings` + `Library`)
+    /// and Unreal (`*.uproject` + `DerivedDataCache` / `Intermediate`) projects.
+    private static func gameEngineProject(
         in node: FileNode, path: String
     ) -> (matches: [Recommendation], claimed: Set<String>)? {
-        let names = Set(node.children.map(\.name))
-        guard names.contains("Assets"), names.contains("ProjectSettings"),
-            let library = node.children.first(where: { $0.name == "Library" && $0.isDirectory }),
-            library.size > 0
-        else { return nil }
+        guard node.children.count >= 2 else { return nil }
 
-        let match = Recommendation(
-            title: "Unity Library in \(node.name)",
-            detail: "Unity re-imports this from Assets when the project opens. Close the "
-                + "project first.",
-            path: path + "/Library", size: library.size, tier: .safe,
-            symbolName: "cube.transparent.fill",
-            family: Recommendation.Family(
-                key: "unity-library", plural: "Unity import caches", scope: "projects"))
-        // Claimed so the walk does not go inside and start suggesting its contents piecemeal.
-        return ([match], ["Library"])
+        var hasAssets = false
+        var hasProjectSettings = false
+        var unityLibrary: FileNode?
+        var hasUproject = false
+        var unrealDDC: FileNode?
+        var unrealIntermediate: FileNode?
+
+        for child in node.children {
+            let name = child.name
+            if child.isDirectory {
+                if name == "Assets" {
+                    hasAssets = true
+                } else if name == "ProjectSettings" {
+                    hasProjectSettings = true
+                } else if name == "Library" {
+                    unityLibrary = child
+                } else if name == "DerivedDataCache" {
+                    unrealDDC = child
+                } else if name == "Intermediate" {
+                    unrealIntermediate = child
+                }
+            } else if !hasUproject && name.count > 9 && name.hasSuffix(".uproject") {
+                hasUproject = true
+            }
+        }
+
+        if hasAssets && hasProjectSettings, let library = unityLibrary, library.size > 0 {
+            let match = Recommendation(
+                title: "Unity Library in \(node.name)",
+                detail: "Unity re-imports this from Assets when the project opens. Close the "
+                    + "project first.",
+                path: path + "/Library", size: library.size, tier: .safe,
+                symbolName: "cube.transparent.fill",
+                family: Recommendation.Family(
+                    key: "unity-library", plural: "Unity import caches", scope: "projects"))
+            return ([match], ["Library"])
+        }
+
+        if hasUproject {
+            var matches: [Recommendation] = []
+            var claimed: Set<String> = []
+            for candidate in [unrealDDC, unrealIntermediate] {
+                guard let child = candidate, child.size > 0 else { continue }
+                matches.append(
+                    Recommendation(
+                        title: "\(child.name) in \(node.name)",
+                        detail: "Compiled shaders and build intermediates Unreal re-derives when the "
+                            + "project opens. The first open afterwards is slow.",
+                        path: path + "/" + child.name, size: child.size, tier: .safe,
+                        symbolName: "cube.fill",
+                        family: Recommendation.Family(
+                            key: "unreal-derived-data", plural: "Unreal derived data caches",
+                            scope: "projects"))
+                )
+                claimed.insert(child.name)
+            }
+            if !matches.isEmpty { return (matches, claimed) }
+        }
+
+        return nil
     }
 
-    /// Unreal's derived data and build intermediates rebuild from the project, and both names
-    /// are ordinary enough English that a bare name match would be wrong.
-    ///
-    /// Gated on a `.uproject` file sitting beside them. `Saved` is deliberately absent: most
-    /// cleanup guides on the internet lump it in with these two, but it holds autosaves and
-    /// crash recovery, which for someone whose editor died before they saved is the only copy
-    /// of their work.
-    private static func unrealProject(
-        in node: FileNode, path: String
-    ) -> (matches: [Recommendation], claimed: Set<String>)? {
-        guard node.children.contains(where: {
-            !$0.isDirectory && ($0.name as NSString).pathExtension == "uproject"
-        }) else { return nil }
-
-        let derived = node.children.filter {
-            $0.isDirectory && ($0.name == "DerivedDataCache" || $0.name == "Intermediate")
-                && $0.size > 0
+    /// Checks whether a directory (or its parent) carries a project marker, consulting the
+    /// in-memory children first and falling back to `access(2)` only when small files were
+    /// folded into an `.aggregate` child during a real scan.
+    private static func hasMarker(
+        in directory: FileNode,
+        directoryPath: String,
+        exactNames: Set<String>,
+        suffixes: [String] = []
+    ) -> Bool {
+        guard !exactNames.isEmpty || !suffixes.isEmpty else { return false }
+        var hasAggregate = false
+        for child in directory.children {
+            if child.kind == .aggregate {
+                hasAggregate = true
+                continue
+            }
+            if exactNames.contains(child.name) { return true }
+            if !suffixes.isEmpty {
+                for suffix in suffixes where child.name.hasSuffix(suffix) {
+                    return true
+                }
+            }
         }
-        guard !derived.isEmpty else { return nil }
-
-        let matches = derived.map { child in
-            Recommendation(
-                title: "\(child.name) in \(node.name)",
-                detail: "Compiled shaders and build intermediates Unreal re-derives when the "
-                    + "project opens. The first open afterwards is slow.",
-                path: path + "/" + child.name, size: child.size, tier: .safe,
-                symbolName: "cube.fill",
-                family: Recommendation.Family(
-                    key: "unreal-derived-data", plural: "Unreal derived data caches",
-                    scope: "projects"))
+        if hasAggregate {
+            for name in exactNames {
+                let candidate = directoryPath == "/" ? "/\(name)" : "\(directoryPath)/\(name)"
+                if access(candidate, F_OK) == 0 { return true }
+            }
         }
-        return (matches, Set(derived.map(\.name)))
+        return false
+    }
+
+    private static func satisfiesMarkerRule(
+        _ rule: MarkerRule,
+        node: FileNode,
+        path: String,
+        parent: FileNode,
+        parentPath: String
+    ) -> Bool {
+        if hasMarker(
+            in: parent, directoryPath: parentPath,
+            exactNames: rule.parentExact, suffixes: rule.parentSuffixes)
+        {
+            return true
+        }
+        if !rule.childExact.isEmpty,
+            hasMarker(in: node, directoryPath: path, exactNames: rule.childExact)
+        {
+            return true
+        }
+        return false
     }
 
     private static func classifyDirectory(
-        _ node: FileNode, components: [String], path: String, now: Date
+        _ node: FileNode,
+        parent: FileNode,
+        parentPath: String,
+        components: [String],
+        path: String,
+        now: Date
     ) -> Recommendation? {
         guard node.size > 0 else { return nil }
 
@@ -836,59 +986,65 @@ public enum RecommendationEngine {
             return match
         }
 
-        if let name = components.last, regenerableDirectories.contains(name) {
-            let project = components.dropLast().last ?? "this project"
-            return Recommendation(
-                title: "\(name) in \(project)",
-                detail: "Build artefacts — your toolchain will regenerate these on next build.",
-                path: path, size: node.size, tier: .safe, symbolName: "hammer.fill",
-                family: .directory(named: name))
-        }
-
-        // Xcode's caches are the single largest reclaimable directory on most dev machines.
-        //
-        // Requires the full Library/Developer/Xcode location rather than matching a bare
-        // "Archives" component: that looser rule matched /private/var/db/powerlog/Library/
-        // BatteryLife/Archives, offering to delete system power logs as "Xcode Archives".
-        if components.count >= 3,
-            components.suffix(3).prefix(2) == ["Library", "Developer"],
-            components.dropLast().last == "Xcode" || components.suffix(2).first == "Xcode"
+        // Xcode's regenerable caches and device symbols under Library/Developer/Xcode.
+        // Checked against a strict allowlist before generic directory rules so DerivedData
+        // gets Xcode-specific copy, while irreplaceable siblings such as Archives and
+        // UserData (and any unknown future Xcode directory) are never offered.
+        let count = components.count
+        if count >= 4,
+            components[count - 4] == "Library",
+            components[count - 3] == "Developer",
+            components[count - 2] == "Xcode"
         {
+            let leaf = components[count - 1]
+            guard regenerableXcodeDirectories.contains(leaf),
+                node.size >= minimumDirectoryRecommendationSize
+            else { return nil }
             return Recommendation(
-                title: "Xcode \(components.last ?? "data")",
-                detail: "Derived data and archives are rebuilt on demand.",
+                title: "Xcode \(leaf)",
+                detail: "Xcode build data, device symbols, and caches that Xcode rebuilds or "
+                    + "re-downloads on demand.",
                 path: path, size: node.size, tier: .safe,
                 symbolName: "wrench.and.screwdriver.fill",
-                family: .directory(named: components.last ?? "Xcode"))
+                family: .directory(named: leaf))
+        }
+
+        if let name = components.last, regenerableDirectories.contains(name) {
+            guard node.size >= minimumDirectoryRecommendationSize else { return nil }
+            if let rule = markerRules[name],
+                !satisfiesMarkerRule(
+                    rule, node: node, path: path, parent: parent, parentPath: parentPath)
+            {
+                return nil
+            }
+            let project = components.count >= 2 ? components[components.count - 2] : "this project"
+            let tier: Recommendation.Tier = reviewOnlyDirectories.contains(name) ? .review : .safe
+            let detail: String
+            switch name {
+            case ".venv", "venv":
+                detail = "Python virtual environment — verify you can recreate it from project requirements before removing."
+            case ".tox":
+                detail = "Tox test environment — recreated on the next tox run, but review first if customised."
+            case ".gradle":
+                detail = "Gradle cache directory — review first; rebuilding re-downloads dependencies."
+            default:
+                detail = "Build artefacts — your toolchain will regenerate these on next build."
+            }
+            return Recommendation(
+                title: "\(name) in \(project)",
+                detail: detail,
+                path: path, size: node.size, tier: tier, symbolName: "hammer.fill",
+                family: .directory(named: name))
         }
 
         return nil
     }
 
-    /// Whether these components name a real per-account Trash.
-    ///
-    /// The position matters, not just the name. This rule used to match any directory called
-    /// `.Trash` anywhere on the volume, and it hands out the one action in the app that
-    /// deletes without a Trash to recover from — so a checked-in fixture directory, a synced
-    /// folder, or a `.Trash` inside a disk image would have had its contents destroyed on the
-    /// strength of its name alone. Only `Users/<account>/.Trash` is somewhere macOS actually
-    /// puts deleted files.
-    ///
-    /// Anything else named `.Trash` simply falls through to the ordinary rules, which is the
-    /// safe default: at worst it goes unsuggested.
     static func isUserTrash(components: [String]) -> Bool {
-        guard components.count == 3, components.last == ".Trash" else { return false }
-        // `home` is the automount path to the same place.
-        return components.first == "Users" || components.first == "home"
+        guard components.count == 3, components[2] == ".Trash" else { return false }
+        return components[0] == "Users" || components[0] == "home"
     }
 
-    /// Caches belonging to the editing and design tools, which are the largest regenerable
-    /// directories on a working creative machine.
-    ///
-    /// Every match here earns its place from an anchored path or a vendor-specific name. None
-    /// of them match a bare English word: "Renders", "Previews", "Proxies" and "Cache" are
-    /// where a large share of 3D artists and photographers keep finished work, and matching one
-    /// of those on name alone is the fastest way to delete someone's output.
     private static func mediaToolCaches(
         _ node: FileNode, components: [String], path: String
     ) -> Recommendation? {
@@ -904,13 +1060,13 @@ public enum RecommendationEngine {
                 family: Recommendation.Family(key: key, plural: plural, scope: scope))
         }
 
-        // Every Adobe video and audio app shares one media cache, keyed on the source clip
-        // rather than the project, so it long outlives the projects that filled it. Anchored
-        // under the user's own Application Support: the copy at the system root is licensing
-        // data, not cache.
-        if components.first == "Users", components.count >= 5,
-            Array(components.suffix(5).prefix(4))
-                == ["Library", "Application Support", "Adobe", "Common"],
+        let count = components.count
+        if count >= 6,
+            components[0] == "Users",
+            components[count - 5] == "Library",
+            components[count - 4] == "Application Support",
+            components[count - 3] == "Adobe",
+            components[count - 2] == "Common",
             name == "Media Cache Files" || name == "Media Cache"
         {
             return made(
@@ -920,9 +1076,11 @@ public enum RecommendationEngine {
                 key: "adobe-media-cache", plural: "Adobe media caches", scope: "places")
         }
 
-        // Photoshop and Lightroom both ship a Purge button for this one.
-        if components.suffix(3) == ["Library", "Caches", "Adobe Camera Raw"]
-            || components.suffix(5) == ["Library", "Caches", "Adobe", "Camera Raw", "Cache"]
+        if (count >= 3 && components[count - 3] == "Library" && components[count - 2] == "Caches"
+            && name == "Adobe Camera Raw")
+            || (count >= 5 && components[count - 5] == "Library" && components[count - 4] == "Caches"
+                && components[count - 3] == "Adobe" && components[count - 2] == "Camera Raw"
+                && name == "Cache")
         {
             return made(
                 "Camera Raw cache",
@@ -931,8 +1089,6 @@ public enum RecommendationEngine {
                 key: "camera-raw-cache", plural: "Camera Raw caches", scope: "places")
         }
 
-        // The default cap is a share of the drive, so this grows to fill whatever it is given.
-        // The name is specific enough to match wherever the user pointed their scratch disk.
         if name.hasPrefix("Adobe After Effects Disk Cache"), name.hasSuffix(".noindex") {
             return made(
                 "After Effects disk cache",
@@ -941,14 +1097,11 @@ public enum RecommendationEngine {
                 key: "ae-disk-cache", plural: "After Effects disk caches", scope: "places")
         }
 
-        // One folder per directory that has ever held a project, so an editor who organises by
-        // job has one per job. Exact names, never a prefix match on "Adobe Premiere Pro ":
-        // "Adobe Premiere Pro Auto-Save" is the crash recovery copy of the project itself.
         if name == "Adobe Premiere Pro Preview Files"
             || name == "Adobe Premiere Pro Video Previews"
             || name == "Adobe Premiere Pro Audio Previews"
         {
-            let project = components.dropLast().last ?? "this project"
+            let project = count >= 2 ? components[count - 2] : "this project"
             return made(
                 "Preview files in \(project)",
                 "Rendered timeline previews Premiere recreates when you render again.",
@@ -956,9 +1109,6 @@ public enum RecommendationEngine {
                 key: "premiere-previews", plural: "Premiere preview files", scope: "projects")
         }
 
-        // Order matters: "Smart Previews.lrdata" also ends in " Previews.lrdata", and smart
-        // previews are what let a photographer edit with the originals offline. For anyone
-        // travelling with a laptop they are the only editable copy on the machine.
         if name.hasSuffix(" Smart Previews.lrdata") {
             return made(
                 "Smart previews for \(catalogName(from: name, suffix: " Smart Previews.lrdata"))",
@@ -976,10 +1126,6 @@ public enum RecommendationEngine {
                 key: "lightroom-previews", plural: "Lightroom preview caches", scope: "catalogs")
         }
 
-        // Resolve's working folder is configurable, so these cannot be anchored to a path. The
-        // names are CamelCase and vendor-specific, which is what makes matching them at any
-        // depth defensible where "Cache" or "Proxies" would not be. `.gallery`, which holds a
-        // colourist's graded stills and regenerates from nothing, is not in this list.
         if name == "CacheClip" || name == "OptimizedMedia" {
             return made(
                 "Resolve render cache",
@@ -999,17 +1145,12 @@ public enum RecommendationEngine {
         return nil
     }
 
-    /// Strips a known suffix so a row can name the catalog rather than the directory.
     private static func catalogName(from name: String, suffix: String) -> String {
         String(name.dropLast(suffix.count))
     }
 
     /// Chromium's compiled-JavaScript, GPU and shader caches, which live in each app's own
     /// profile rather than in `~/Library/Caches`.
-    ///
-    /// Every Electron app carries a full Chromium, so a modern Mac has dozens of these. Mole
-    /// owns `~/Library/Caches` and does not reach here, which is why they are Disker's to
-    /// claim.
     ///
     /// The dangerous part is what sits beside them. `Local Storage`, `IndexedDB`,
     /// `Local Extension Settings` and `Service Worker/Database` are all substantial and all
@@ -1019,19 +1160,19 @@ public enum RecommendationEngine {
     private static func browserProfileCaches(
         _ node: FileNode, components: [String], path: String
     ) -> Recommendation? {
-        guard let name = components.last, node.size > 0,
-            components.contains("Application Support") || components.contains("Containers")
-                || components.contains("Group Containers")
-        else { return nil }
+        guard let name = components.last, node.size >= minimumDirectoryRecommendationSize else {
+            return nil
+        }
 
-        let parent = components.dropLast().last
+        let parent = components.count >= 2 ? components[components.count - 2] : nil
         let isCache =
             rebuildableChromiumCaches.contains(name)
             || (name == "Cache_Data" && parent == "Cache")
             || ((name == "CacheStorage" || name == "ScriptCache") && parent == "Service Worker")
         guard isCache else { return nil }
 
-        let app = appName(inside: components) ?? "an app"
+        // Only check container ancestry after the cheap leaf-name test matches.
+        guard let app = appName(inside: components) else { return nil }
         return Recommendation(
             title: "\(name) in \(app)",
             detail: "Compiled scripts and shaders the app rebuilds on next launch, costing a "
@@ -1041,18 +1182,16 @@ public enum RecommendationEngine {
                 key: "chromium-profile-cache", plural: "rebuildable app caches", scope: "apps"))
     }
 
-    /// Exact directory names Chromium uses for caches it will rebuild without being asked.
     private static let rebuildableChromiumCaches: Set<String> = [
         "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache", "GrShaderCache",
         "ShaderCache", "CachedData", "component_crx_cache",
     ]
 
-    /// The component just below the container directory, which is the app these caches belong
-    /// to — good enough to name a row without reading anything.
     private static func appName(inside components: [String]) -> String? {
-        for anchor in ["Application Support", "Containers", "Group Containers"] {
-            if let index = components.lastIndex(of: anchor), index + 1 < components.count {
-                return components[index + 1]
+        for index in stride(from: components.count - 1, through: 0, by: -1) {
+            let comp = components[index]
+            if comp == "Application Support" || comp == "Containers" || comp == "Group Containers" {
+                return index + 1 < components.count ? components[index + 1] : nil
             }
         }
         return nil

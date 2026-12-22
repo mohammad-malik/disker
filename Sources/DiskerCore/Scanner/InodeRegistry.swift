@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Tracks inodes already counted, so hardlinks and APFS clones are charged exactly once.
@@ -40,32 +41,79 @@ final class InodeRegistry: @unchecked Sendable {
     }
 }
 
-/// Aggregates live counters and throttles progress callbacks.
+/// Aggregates live counters and time-coalesces progress callbacks to ~5–10 Hz.
 ///
-/// Reporting every file would flood the UI with far more updates than a display can show;
-/// emitting on a byte/file interval keeps the status line lively without the scan paying
-/// for it.
+/// Reporting every N files fired over 100 times/second on fast NVMe drives, flooding the
+/// main actor and starving SwiftUI layout. Time-coalescing keeps UI updates steady at ~8 Hz
+/// while carrying per-top-level-folder byte counters for progressive chart streaming.
 final class ProgressReporter: @unchecked Sendable {
+    struct TopLevelSlot {
+        let name: String
+        let isDirectory: Bool
+        let order: Int
+        var bytes: UInt64
+        var files: Int
+    }
+
     private let lock = NSLock()
     private var files = 0
     private var bytes: UInt64 = 0
-    private var lastReportedFiles = 0
+    private var slots: [TopLevelSlot] = []
+    private var lastReportNanos: UInt64 = 0
+    private var emittedCount = 0
+    private var sequence: UInt64 = 0
+    private let minIntervalNanos: UInt64
+    private let nowNanos: @Sendable () -> UInt64
     private let emit: @Sendable (ScanProgress) -> Void
-    private let interval: Int
 
-    init(interval: Int = 2000, emit: @escaping @Sendable (ScanProgress) -> Void) {
-        self.interval = interval
+    /// Default interval is 125 ms (8 Hz), right in the 5–10 Hz sweet spot.
+    init(
+        minIntervalNanoseconds: UInt64 = 125_000_000,
+        nowNanos: @escaping @Sendable () -> UInt64 = { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) },
+        emit: @escaping @Sendable (ScanProgress) -> Void
+    ) {
+        self.minIntervalNanos = minIntervalNanoseconds
+        self.nowNanos = nowNanos
         self.emit = emit
     }
 
-    func record(files newFiles: Int, bytes newBytes: UInt64, path: String) {
+    /// Registers the scan root's top-level entries once before workers start.
+    func configureTopLevel(_ initialSlots: [TopLevelSlot], rootPath: String) {
+        var initialSnapshot: ScanProgress?
+        lock.lock()
+        slots = initialSlots
+        for slot in initialSlots {
+            files += slot.files
+            bytes &+= slot.bytes
+        }
+        if !initialSlots.isEmpty {
+            lastReportNanos = nowNanos()
+            emittedCount += 1
+            sequence += 1
+            initialSnapshot = makeSnapshotLocked(path: rootPath, sequence: sequence)
+        }
+        lock.unlock()
+
+        if let initialSnapshot { emit(initialSnapshot) }
+    }
+
+    func record(files newFiles: Int, bytes newBytes: UInt64, topLevelIndex: Int, path: String) {
         var snapshot: ScanProgress?
         lock.lock()
         files += newFiles
         bytes &+= newBytes
-        if files - lastReportedFiles >= interval {
-            lastReportedFiles = files
-            snapshot = ScanProgress(filesScanned: files, bytesScanned: bytes, currentPath: path)
+        if topLevelIndex >= 0 && topLevelIndex < slots.count {
+            slots[topLevelIndex].bytes &+= newBytes
+            slots[topLevelIndex].files += newFiles
+        }
+        // Sample the clock inside the lock so two workers cannot race on `lastReportNanos`
+        // and compare without wrapping subtraction.
+        let now = nowNanos()
+        if lastReportNanos == 0 || (now >= lastReportNanos && now - lastReportNanos >= minIntervalNanos) {
+            lastReportNanos = now
+            emittedCount += 1
+            sequence += 1
+            snapshot = makeSnapshotLocked(path: path, sequence: sequence)
         }
         lock.unlock()
 
@@ -74,9 +122,34 @@ final class ProgressReporter: @unchecked Sendable {
         if let snapshot { emit(snapshot) }
     }
 
+    private func makeSnapshotLocked(path: String, sequence: UInt64) -> ScanProgress {
+        let entries = slots.map {
+            TopLevelProgress(
+                name: $0.name,
+                bytes: $0.bytes,
+                files: $0.files,
+                isDirectory: $0.isDirectory,
+                order: $0.order
+            )
+        }
+        return ScanProgress(
+            filesScanned: files,
+            bytesScanned: bytes,
+            currentPath: path,
+            topLevelEntries: entries,
+            sequence: sequence
+        )
+    }
+
     var totals: (files: Int, bytes: UInt64) {
         lock.lock()
         defer { lock.unlock() }
         return (files, bytes)
+    }
+
+    var emissionCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return emittedCount
     }
 }

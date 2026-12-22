@@ -119,4 +119,30 @@ struct SunburstLayoutTests {
         #expect(StorageCategory.classify(components: ["Users", "alex"]) == .users)
         #expect(StorageCategory.classify(components: ["System"]) == .system)
     }
+
+    @Test("Indexed hit testing matches segments across rings via binary search")
+    func indexedHitTestingMatchesAcrossRings() throws {
+        let segments = SunburstLayout.build(root: tree())
+        let index = SunburstHitIndex(segments: segments)
+        let innerRadius = 50.0
+        let ringWidth = 40.0
+
+        // Ring 0 at angle 0 (straight up) -> "big"
+        #expect(
+            index.segment(at: (x: 0, y: -70), innerRadius: innerRadius, ringWidth: ringWidth)?.node.name
+                == "big")
+
+        // Ring 1 inside "big"'s arc (radius = 110 -> ring 1) -> "inner-a"
+        #expect(
+            index.segment(at: (x: 10, y: -110), innerRadius: innerRadius, ringWidth: ringWidth)?.node.name
+                == "inner-a")
+
+        // Outside outer ring -> nil
+        #expect(
+            index.segment(at: (x: 0, y: -500), innerRadius: innerRadius, ringWidth: ringWidth) == nil)
+
+        // Inside hub -> nil
+        #expect(
+            index.segment(at: (x: 10, y: -10), innerRadius: innerRadius, ringWidth: ringWidth) == nil)
+    }
 }

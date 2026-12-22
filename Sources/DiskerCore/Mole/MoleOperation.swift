@@ -1,118 +1,148 @@
 import Foundation
 
-/// The Mole commands Disker can run, and what each accepts.
+/// The Mole commands Disker offers, and how each one is allowed to run.
 ///
-/// Mirrors Mole 1.43.1's actual CLI rather than an idealised version of it — every option
-/// here corresponds to a real flag, so the configuration screen cannot offer something the
-/// binary will reject.
-public enum MoleOperation: String, CaseIterable, Identifiable, Sendable {
+/// Checked against Mole 1.72's scripts, not its help text. What decides the design is how each
+/// command behaves when standard input is not a terminal:
+///
+/// - `clean` runs unattended. It skips the system-level steps (they need `sudo`) and says so.
+/// - `purge` refuses unless given `--yes`, which confirms unattended cleanup.
+/// - `uninstall` refuses to confirm without a terminal, on purpose: "a script or agent could
+///   confirm an uninstall nobody reviewed".
+/// - `installer` only offers an interactive selector.
+/// - `optimize` asks for an administrator password for most of its tasks.
+///
+/// So every tool finishes inside Disker, each in the way that fits:
+///
+/// - Clean and Purge run Mole itself (Purge with `--yes`, after Disker's own confirmation).
+/// - Installers: Disker finds the files by Mole's rules (`InstallerScanner`) and moves the
+///   ones the user ticks to the Trash.
+/// - Uninstall: Mole's dry run is the plan; Disker moves exactly those rows to the Trash
+///   (`RemovalPlanner`), asking macOS for an administrator only for rows that need one.
+/// - Optimize runs Mole without administrator rights, and Disker performs the few steps
+///   Mole's preview said need them through macOS's own password prompt (`AdminScript`).
+///
+/// Disker never answers a Mole prompt and never collects a password.
+public enum MoleOperation: String, CaseIterable, Identifiable, Sendable, Codable {
     case clean
-    case optimize
     case purge
-    case installer
     case uninstall
+    case installer
+    case optimize
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
         case .clean: return "Clean"
-        case .optimize: return "Optimize"
-        case .purge: return "Purge Project Artifacts"
-        case .installer: return "Remove Installers"
+        case .purge: return "Project Files"
         case .uninstall: return "Uninstall Apps"
+        case .installer: return "Installers"
+        case .optimize: return "Optimize"
         }
     }
 
     public var summary: String {
         switch self {
         case .clean:
-            return "Caches, logs, temporary files, and leftovers from apps you already removed."
-        case .optimize:
-            return "Rebuilds system caches and services, and repairs safe maintenance issues."
+            return "Caches, logs, temporary files and leftovers from apps you already removed."
         case .purge:
-            return "Build artifacts in your project folders — node_modules, target, .venv and similar."
-        case .installer:
-            return "Downloaded .dmg, .pkg, .iso, .xip and .zip installers you no longer need."
+            return "Build folders in your projects, such as node_modules, target and .venv."
         case .uninstall:
-            return "Removes applications along with their support files and preferences."
+            return "Removes apps together with their support files and preferences."
+        case .installer:
+            return "Disk images, packages and archives of apps you already installed."
+        case .optimize:
+            return "Refreshes system caches and services, and repairs safe maintenance issues."
         }
     }
 
     public var symbolName: String {
         switch self {
         case .clean: return "sparkles"
-        case .optimize: return "wrench.and.screwdriver"
         case .purge: return "hammer"
+        case .uninstall: return "xmark.app"
         case .installer: return "shippingbox"
-        case .uninstall: return "trash.square"
+        case .optimize: return "gauge.with.dots.needle.67percent"
         }
     }
 
-    /// Whether Mole prompts before acting. All of these are interactive, which is precisely
-    /// why they run in an embedded terminal rather than silently.
-    public var supportsWhitelist: Bool {
-        self == .clean || self == .optimize
+    /// Whether the run deletes files for good rather than moving them to the Trash.
+    /// From Mole's README: "`clean`, `purge`, and `installer` delete permanently" — but
+    /// Installers here are moved to the Trash by Disker, not deleted by Mole.
+    public var deletesPermanently: Bool {
+        self == .clean || self == .purge
     }
 
-    public var supportsExternalVolume: Bool { self == .clean }
-    public var supportsCustomPaths: Bool { self == .purge }
-    public var supportsIncludeEmpty: Bool { self == .purge }
-    public var supportsPermanent: Bool { self == .uninstall }
-    public var supportsAppNames: Bool { self == .uninstall }
+    /// Whether the run is Disker moving files to the Trash rather than Mole running.
+    public var movesToTrash: Bool { self == .installer || self == .uninstall }
 
-    /// Needs administrator rights for full effect; Mole says so itself during a dry run.
-    public var mayRequireSudo: Bool {
-        self == .clean || self == .optimize
-    }
+    /// Whether "Protect" means anything here. Clean and Purge both consult
+    /// `~/.config/mole/whitelist` before removing a path.
+    public var honoursWhitelist: Bool { self == .clean || self == .purge }
+
+    /// The tag Mole writes in `operations.log` for a real run of this command.
+    public var logTag: String { rawValue }
 }
 
 /// A configured Mole invocation.
 public struct MoleConfiguration: Sendable, Equatable {
     public var operation: MoleOperation = .clean
-    /// Defaults on. A destructive tool should open on preview, not on execution.
-    public var dryRun: Bool = true
-    public var includeEmpty: Bool = false
-    /// Bypasses the Trash entirely — Mole documents this as `rm -rf`, so it is off by
-    /// default and called out in the UI rather than presented as an ordinary checkbox.
-    public var permanent: Bool = false
-    public var externalVolumePath: String = ""
-    public var appNames: String = ""
+    /// Purge only: list empty artifact folders too.
+    public var includeEmpty = false
+    /// Uninstall only. Each element is one name exactly as `mole uninstall --list` reported
+    /// it, so "Parallels Desktop" stays one argument instead of becoming two.
+    public var appNames: [String] = []
 
-    public init() {}
+    public init(operation: MoleOperation = .clean) {
+        self.operation = operation
+    }
 
-    /// Arguments for the configured run.
-    public func arguments() -> [String] {
-        var result = [operation.rawValue]
-
-        if dryRun { result.append("--dry-run") }
-
-        switch operation {
-        case .clean:
-            let path = externalVolumePath.trimmingCharacters(in: .whitespaces)
-            if !path.isEmpty { result.append(contentsOf: ["--external", path]) }
-        case .purge:
-            if includeEmpty { result.append("--include-empty") }
-        case .uninstall:
-            if permanent { result.append("--permanent") }
-            let names =
-                appNames
-                .split(whereSeparator: { $0 == "," || $0.isWhitespace })
-                .map(String.init)
-                .filter { !$0.isEmpty }
-            result.append(contentsOf: names)
-        case .optimize, .installer:
-            break
-        }
-
+    /// Arguments for a preview, which never changes anything.
+    public func previewArguments() -> [String] {
+        var result = [operation.rawValue, "--dry-run"]
+        if operation == .purge, includeEmpty { result.append("--include-empty") }
+        if operation == .uninstall { result.append(contentsOf: appNames) }
         return result
     }
 
-    /// The equivalent shell command, shown so the user can see exactly what will run.
-    public func commandLine() -> String {
-        (["mole"] + arguments()).joined(separator: " ")
+    /// Arguments for a real Mole run inside Disker. Nil for the tools Disker carries out
+    /// itself (Installers and Uninstall move files to the Trash without running Mole).
+    public func runArguments() -> [String]? {
+        switch operation {
+        case .clean:
+            return ["clean"]
+        case .purge:
+            // `--yes` is Mole's own switch for confirming unattended cleanup. Disker passes it
+            // only after its confirmation dialog, against a preview taken moments before.
+            var result = ["purge", "--yes"]
+            if includeEmpty { result.append("--include-empty") }
+            return result
+        case .optimize:
+            // Without a terminal Mole skips the steps that need an administrator and says
+            // so; Disker runs those itself, through macOS's password prompt.
+            return ["optimize"]
+        case .uninstall, .installer:
+            return nil
+        }
     }
 
-    /// True when the configuration will delete things.
-    public var isDestructive: Bool { !dryRun }
+    /// Arguments for Clean's optional Terminal run, the one way to include system caches:
+    /// Mole asks for the administrator password there itself.
+    public func terminalArguments() -> [String] {
+        [operation.rawValue]
+    }
+
+    /// A shell command line, with every argument quoted so names with spaces survive.
+    public func commandLine(binary: String = "mo", arguments: [String]) -> String {
+        ([binary] + arguments).map(Self.shellQuoted).joined(separator: " ")
+    }
+
+    public static func shellQuoted(_ argument: String) -> String {
+        let safe = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_./=:@%+,"))
+        if !argument.isEmpty, argument.unicodeScalars.allSatisfy(safe.contains) {
+            return argument
+        }
+        return "'" + argument.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
 }

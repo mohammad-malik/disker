@@ -38,6 +38,23 @@ struct FileNodeTests {
         #expect(!dir.children.contains { $0.name == "tiny-file" })
     }
 
+    @Test("Unreal .uproject marker files survive folding and child-cap truncation")
+    func uprojectFilesAreNeverFolded() {
+        let options = ScanOptions(smallFileThreshold: 1_000_000, maxChildrenPerDirectory: 4)
+        var children = (0..<10).map {
+            FileNode(name: "asset\($0).pak", size: 2_000_000 + UInt64($0), kind: .file)
+        }
+        children.append(FileNode(name: "MyGame.uproject", size: 512, kind: .file))
+        children.append(FileNode(name: "readme.txt", size: 512, kind: .file))
+
+        let dir = FileNode.directory(name: "MyGame", rawChildren: children, options: options)
+
+        #expect(dir.children.contains { $0.name == "MyGame.uproject" && $0.kind == .file })
+        #expect(!dir.children.contains { $0.name == "readme.txt" })
+        #expect(dir.fileCount == 12)
+        #expect(dir.size == children.reduce(UInt64(0)) { $0 + $1.size })
+    }
+
     @Test("Children are ordered largest first")
     func childrenSortedBySize() {
         let options = ScanOptions(smallFileThreshold: 0)

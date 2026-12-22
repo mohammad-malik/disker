@@ -1,33 +1,18 @@
 import Foundation
+import os
+import Synchronization
 
 /// Recursive volume scanner built on `getattrlistbulk(2)`.
 ///
 /// Traversal runs on an explicit pool of worker threads pulling from one shared stack of
-/// directories, rather than by recursing and fanning out at each level. Workers only ever
-/// touch the shared stack, the inode registry, and the progress counters; each finished
-/// directory is assembled into an immutable `FileNode` exactly once, by whichever worker
-/// happens to complete its last child.
-///
-/// **Why a work queue rather than nested fan-out.** This first parallelised only the root's
-/// immediate children, which made a scan run at the speed of its single largest subtree.
-/// Real disks are enormously lopsided — on the machine this was developed against, `Users`
-/// held 139 GB of 205 GB — so one thread walked two thirds of the disk while the rest sat
-/// idle after a second or two. A full scan took 31s at 27% CPU, about one core of eight.
-///
-/// The obvious repair, calling `DispatchQueue.concurrentPerform` at every level instead of
-/// just the root, does not work, and it is worth recording why so nobody tries it again.
-/// `concurrentPerform` runs its iterations on the calling thread plus whatever pool threads
-/// are free; once the outer region has claimed the pool, an inner region finds nothing spare
-/// and quietly runs its iterations on the caller alone — that is, serially. Measured with a
-/// deliberately generous fan-out budget that recorded *zero* refusals, `Users` still took
-/// 27.0s inside a whole-volume scan against 16.1s when scanned by itself. The nesting bought
-/// nothing; the pool was the ceiling all along.
-///
-/// The work parallelises well once the parallelism is real, because it is bound by syscall
-/// latency rather than by disk bandwidth or CPU. Over one identical set of directories with
-/// the cache equally warm, serial traversal took 11.9s at 35% CPU against 5.1s at 78%.
+/// directories, each reusing a single 64 KB bulk-read buffer. Small single-link files are
+/// folded directly without allocating `String`, `Date`, or `FileNode` objects, and
+/// `FileNode.directory` assembly + sorting happens completely outside the global queue lock.
 public struct VolumeScanner: Sendable {
     public let options: ScanOptions
+
+    private static let perfLog = Logger(subsystem: "dev.disker.Disker", category: "Performance")
+    private static let signposter = OSSignposter(logger: perfLog)
 
     public init(options: ScanOptions = ScanOptions()) {
         self.options = options
@@ -48,27 +33,48 @@ public struct VolumeScanner: Sendable {
         path: String,
         onProgress: @escaping @Sendable (ScanProgress) -> Void = { _ in }
     ) async throws -> ScanResult {
+        try Task.checkCancellation()
         let options = self.options
-        return try await withCheckedThrowingContinuation { continuation in
-            // Blocking syscalls belong off the cooperative pool — occupying its threads
-            // for the length of a full-volume walk would starve everything else.
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    let result = try Self.performScan(
-                        path: path, options: options, onProgress: onProgress)
-                    continuation.resume(returning: result)
-                } catch {
-                    continuation.resume(throwing: error)
+        let queue = TraversalQueue()
+        let cancellation = ScanCancellation(queue: queue)
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                // Blocking syscalls belong off the cooperative pool — occupying its threads
+                // for the length of a full-volume walk would starve everything else.
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        let result = try Self.performScan(
+                            path: path,
+                            options: options,
+                            queue: queue,
+                            cancellation: cancellation,
+                            onProgress: onProgress
+                        )
+                        continuation.resume(returning: result)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
                 }
             }
+        } onCancel: {
+            cancellation.cancel()
         }
     }
 
     private static func performScan(
         path: String,
         options: ScanOptions,
+        queue: TraversalQueue,
+        cancellation: ScanCancellation,
         onProgress: @escaping @Sendable (ScanProgress) -> Void
     ) throws -> ScanResult {
+        if cancellation.isCancelled { throw CancellationError() }
+
+        let signpostID = signposter.makeSignpostID()
+        let signpostState = signposter.beginInterval("VolumeScan", id: signpostID, "\(path, privacy: .public)")
+        defer { signposter.endInterval("VolumeScan", signpostState) }
+
         let started = Date()
         let rootPath = (path as NSString).standardizingPath
 
@@ -83,22 +89,17 @@ public struct VolumeScanner: Sendable {
             options.stayOnDevice
             ? VolumeBoundaries(scanRoot: rootPath) : VolumeBoundaries(explicit: [])
 
-        // Read the root up front rather than handing it to a worker, so an unreadable root
-        // is reported as an error instead of silently becoming an empty scan.
-        var topLevel: [BulkEntry] = []
-        do {
-            try BulkDirectoryReader.read(path: rootPath) { topLevel.append($0) }
-        } catch {
-            throw ScanError.rootUnreadable(path: rootPath, errno: EACCES)
-        }
-
-        let queue = TraversalQueue()
         let context = ScanContext(
             options: options,
+            excludedPaths: options.normalizedExcludedPaths(),
             boundaries: boundaries,
             registry: InodeRegistry(),
-            reporter: ProgressReporter(emit: onProgress),
-            queue: queue
+            reporter: ProgressReporter(
+                minIntervalNanoseconds: options.progressIntervalNanoseconds,
+                emit: onProgress
+            ),
+            queue: queue,
+            cancellation: cancellation
         )
 
         let rootName = (rootPath as NSString).lastPathComponent
@@ -106,44 +107,55 @@ public struct VolumeScanner: Sendable {
             name: rootName.isEmpty ? rootPath : rootName,
             path: rootPath,
             accessTime: nil,
-            parent: nil
+            parent: nil,
+            topLevelIndex: -1
         )
 
-        expand(task: rootTask, entries: topLevel, context: context)
-        queue.run(workerCount: options.workerCount) { task in
-            process(task: task, context: context)
+        // Read the root up front rather than handing it to a worker, so an unreadable root
+        // is reported as an error instead of silently becoming an empty scan, and so we can
+        // assign deterministic top-level progress slots before any worker starts.
+        let rootBuffer = BulkDirectoryReader.allocateBuffer()
+        defer { rootBuffer.deallocate() }
+        try expandRoot(task: rootTask, buffer: rootBuffer, context: context)
+
+        if cancellation.isCancelled { throw CancellationError() }
+
+        queue.run(workerCount: options.workerCount) { task, workerBuffer in
+            process(task: task, buffer: workerBuffer, context: context)
         }
 
-        // Set by the worker that finalised the root, or by `expand` above if the root had
+        if cancellation.isCancelled { throw CancellationError() }
+
+        // Set by the worker that finalised the root, or by `expandRoot` above if the root had
         // no traversable subdirectories at all.
         guard let root = rootTask.finishedNode else {
             throw ScanError.rootUnreadable(path: rootPath, errno: EIO)
         }
 
+        let duration = Date().timeIntervalSince(started)
+        let inaccessibleCount = context.inaccessibleCount
+        perfLog.info(
+            "VolumeScan complete path=\(rootPath, privacy: .public) files=\(root.fileCount) bytes=\(root.size) inaccessible=\(inaccessibleCount) duration_ms=\(Int(duration * 1000))"
+        )
+
         if ProcessInfo.processInfo.environment["DISKER_SCAN_STATS"] == "1" {
             let stats = queue.statistics
             let line =
                 "  workers \(options.workerCount), directories \(stats.processed), "
-                + "peak queue depth \(stats.peakDepth)\n"
+                + "peak queue depth \(stats.peakDepth), progress callbacks \(context.reporter.emissionCount)\n"
             FileHandle.standardError.write(Data(line.utf8))
         }
 
         return ScanResult(
             root: root,
             rootPath: rootPath,
-            duration: Date().timeIntervalSince(started),
-            inaccessibleCount: root.inaccessibleCount,
+            duration: duration,
+            inaccessibleCount: inaccessibleCount,
             deduplicatedBytes: context.registry.deduplicatedBytes
         )
     }
 
     /// Emits `OPEN`/`DONE` around every directory read when `DISKER_TRACE_OPENS=1`.
-    ///
-    /// Pairing the two is the point: a scan that appears hung is nearly always blocked in
-    /// `open(2)` on a handful of directories, and the paths with an `OPEN` and no matching
-    /// `DONE` name them exactly. That is how a stall was traced to directories which take a
-    /// flat ~21 seconds each to open for any process lacking Full Disk Access — every worker
-    /// sat in the kernel while the app looked frozen and burned no CPU at all.
     private static let tracesOpens =
         ProcessInfo.processInfo.environment["DISKER_TRACE_OPENS"] == "1"
 
@@ -151,21 +163,270 @@ public struct VolumeScanner: Sendable {
     private static let reportsFailures =
         ProcessInfo.processInfo.environment["DISKER_SCAN_STATS"] == "1"
 
-    /// Reads one directory and hands its contents back to the queue.
-    private static func process(task: DirectoryTask, context: ScanContext) {
-        var entries: [BulkEntry] = []
+    /// Stable priority order for top-level locations on the boot data volume so progressive
+    /// wedges and sidebar entries never jump around while scanning.
+    private static func stableTopLevelRank(for name: String) -> Int {
+        switch name {
+        case "Users": return 0
+        case "Applications": return 1
+        case "Library": return 2
+        case "opt": return 3
+        case "private": return 4
+        case "System": return 5
+        case "usr": return 6
+        default: return 100
+        }
+    }
+
+    /// Reads the root directory, registers stable top-level progress slots, and kicks off
+    /// the work queue.
+    private static func expandRoot(
+        task: DirectoryTask,
+        buffer: UnsafeMutableRawPointer,
+        context: ScanContext
+    ) throws {
+        var retainedLeaves: [FileNode] = []
+        var foldedSize: UInt64 = 0
+        var foldedCount = 0
+        var flags: FileNode.Flags = []
+
+        struct PendingSubdir {
+            let name: String
+            let path: String
+            let accessTime: Date?
+        }
+        var pendingSubdirs: [PendingSubdir] = []
+        var topLevelFileSlots: [(name: String, bytes: UInt64, files: Int)] = []
+
+        let threshold = context.options.smallFileThreshold
+
+        let status: BulkDirectoryReader.ReadStatus
+        do {
+            status = try BulkDirectoryReader.read(
+                path: task.path,
+                buffer: buffer,
+                isCancelled: { context.cancellation.isCancelled }
+            ) { raw in
+                guard raw.isDirectory else {
+                    let result = consumeNonDirectory(raw: raw, threshold: threshold, context: context)
+                    if let node = result.retainedNode {
+                        retainedLeaves.append(node)
+                        topLevelFileSlots.append((name: node.name, bytes: node.size, files: 1))
+                    } else {
+                        foldedSize &+= result.bytes
+                        foldedCount += 1
+                    }
+                    return
+                }
+
+                let name = raw.makeName()
+                let childPath = task.path == "/" ? "/\(name)" : "\(task.path)/\(name)"
+                if context.excludedPaths.contains(childPath) { return }
+
+                if context.boundaries.isBoundary(childPath) {
+                    retainedLeaves.append(
+                        FileNode(
+                            name: name, size: 0, kind: .directory,
+                            flags: .crossedDevice, fileCount: 0))
+                    return
+                }
+
+                if context.options.skipTCCProtectedLocations
+                    && context.options.isTCCProtected(childPath)
+                {
+                    context.recordInaccessible()
+                    retainedLeaves.append(
+                        FileNode(
+                            name: name, size: 0, kind: .directory,
+                            flags: .inaccessible, fileCount: 0))
+                    return
+                }
+
+                pendingSubdirs.append(
+                    PendingSubdir(name: name, path: childPath, accessTime: raw.makeAccessTime()))
+            }
+        } catch BulkDirectoryReader.ReadError.cannotOpen(let code) {
+            throw ScanError.rootUnreadable(path: task.path, errno: code)
+        }
+
+        if status == .cancelled { throw CancellationError() }
+        if case .partialError = status {
+            flags.insert(.inaccessible)
+            context.recordInaccessible()
+        }
+
+        // Assign deterministic slot ordering once at scan start so progressive updates never
+        // reorder top-level wedges or sidebar rows mid-scan.
+        pendingSubdirs.sort { lhs, rhs in
+            let lRank = stableTopLevelRank(for: lhs.name)
+            let rRank = stableTopLevelRank(for: rhs.name)
+            if lRank != rRank { return lRank < rRank }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+
+        var slots: [ProgressReporter.TopLevelSlot] = []
+        slots.reserveCapacity(pendingSubdirs.count + topLevelFileSlots.count + (foldedCount > 0 ? 1 : 0))
+
+        var subdirectories: [DirectoryTask] = []
+        subdirectories.reserveCapacity(pendingSubdirs.count)
+        for (index, subdir) in pendingSubdirs.enumerated() {
+            slots.append(
+                ProgressReporter.TopLevelSlot(
+                    name: subdir.name,
+                    isDirectory: true,
+                    order: index,
+                    bytes: 0,
+                    files: 0
+                )
+            )
+            subdirectories.append(
+                DirectoryTask(
+                    name: subdir.name,
+                    path: subdir.path,
+                    accessTime: subdir.accessTime,
+                    parent: task,
+                    topLevelIndex: index
+                )
+            )
+        }
+
+        var nextOrder = pendingSubdirs.count
+        for fileSlot in topLevelFileSlots.sorted(by: { $0.bytes > $1.bytes }) {
+            slots.append(
+                ProgressReporter.TopLevelSlot(
+                    name: fileSlot.name,
+                    isDirectory: false,
+                    order: nextOrder,
+                    bytes: fileSlot.bytes,
+                    files: fileSlot.files
+                )
+            )
+            nextOrder += 1
+        }
+        if foldedCount > 0 {
+            slots.append(
+                ProgressReporter.TopLevelSlot(
+                    name: "\(foldedCount) smaller items",
+                    isDirectory: false,
+                    order: nextOrder,
+                    bytes: foldedSize,
+                    files: foldedCount
+                )
+            )
+        }
+
+        context.reporter.configureTopLevel(slots, rootPath: task.path)
+
+        if subdirectories.isEmpty {
+            let node = FileNode.directory(
+                name: task.name,
+                rawChildren: retainedLeaves,
+                foldedSize: foldedSize,
+                foldedCount: foldedCount,
+                options: context.options,
+                flags: flags,
+                accessTime: task.accessTime
+            )
+            context.queue.completeLeaf(task: task, node: node, options: context.options)
+        } else {
+            context.queue.configureBuckets(count: subdirectories.count)
+            context.queue.expandInternal(
+                task: task,
+                leaves: retainedLeaves,
+                foldedSize: foldedSize,
+                foldedCount: foldedCount,
+                subdirectories: subdirectories,
+                flags: flags
+            )
+        }
+    }
+
+    /// Reads one directory using the worker's reusable buffer and hands its contents back
+    /// to the queue. All `FileNode` construction and sorting happens outside the queue lock.
+    private static func process(
+        task: DirectoryTask,
+        buffer: UnsafeMutableRawPointer,
+        context: ScanContext
+    ) {
+        if context.cancellation.isCancelled { return }
+
         if tracesOpens {
             FileHandle.standardError.write(Data("OPEN \(task.path)\n".utf8))
         }
-        // Function-scoped so it still fires on the failure path, which is where a stalled
-        // directory eventually lands.
         defer {
             if tracesOpens {
                 FileHandle.standardError.write(Data("DONE \(task.path)\n".utf8))
             }
         }
+
+        var retainedLeaves: [FileNode] = []
+        var subdirectories: [DirectoryTask] = []
+        var foldedSize: UInt64 = 0
+        var foldedCount = 0
+        var directFileCount = 0
+        var directBytes: UInt64 = 0
+        var flags: FileNode.Flags = []
+
+        let threshold = context.options.smallFileThreshold
+        let skipTCC = context.options.skipTCCProtectedLocations
+
+        let status: BulkDirectoryReader.ReadStatus
         do {
-            try BulkDirectoryReader.read(path: task.path) { entries.append($0) }
+            status = try BulkDirectoryReader.read(
+                path: task.path,
+                buffer: buffer,
+                isCancelled: { context.cancellation.isCancelled }
+            ) { raw in
+                guard raw.isDirectory else {
+                    let result = consumeNonDirectory(raw: raw, threshold: threshold, context: context)
+                    directFileCount += 1
+                    directBytes &+= result.bytes
+                    if let node = result.retainedNode {
+                        retainedLeaves.append(node)
+                    } else {
+                        foldedSize &+= result.bytes
+                        foldedCount += 1
+                    }
+                    return
+                }
+
+                let name = raw.makeName()
+                let childPath = task.path == "/" ? "/\(name)" : "\(task.path)/\(name)"
+                if context.excludedPaths.contains(childPath) { return }
+
+                // A firmlink or mount point. Descending would either double-count (every
+                // firmlink under `/` mirrors content that also lives on the data volume) or
+                // stall on a remote share. Reported as a zero-size node so the location stays
+                // visible.
+                if context.boundaries.isBoundary(childPath) {
+                    retainedLeaves.append(
+                        FileNode(
+                            name: name, size: 0, kind: .directory,
+                            flags: .crossedDevice, fileCount: 0))
+                    return
+                }
+
+                // Skip TCC-protected locations without calling open(2) when Full Disk Access
+                // is absent, avoiding blocking macOS permission prompts.
+                if skipTCC && context.options.isTCCProtected(childPath) {
+                    context.recordInaccessible()
+                    retainedLeaves.append(
+                        FileNode(
+                            name: name, size: 0, kind: .directory,
+                            flags: .inaccessible, fileCount: 0))
+                    return
+                }
+
+                subdirectories.append(
+                    DirectoryTask(
+                        name: name,
+                        path: childPath,
+                        accessTime: raw.makeAccessTime(),
+                        parent: task,
+                        topLevelIndex: task.topLevelIndex
+                    )
+                )
+            }
         } catch {
             // Almost always a missing Full Disk Access grant. Record it and keep going —
             // a partial map with an honest warning beats aborting the whole scan.
@@ -178,234 +439,394 @@ public struct VolumeScanner: Sendable {
                 FileHandle.standardError.write(
                     Data("  UNREADABLE errno=\(code) \(reason) \(task.path)\n".utf8))
             }
-            context.queue.finishExpansion(
-                of: task, leaves: [], subdirectories: [], flags: .inaccessible, context: context)
+            context.recordInaccessible()
+            let inaccessibleNode = FileNode(
+                name: task.name,
+                size: 0,
+                kind: .directory,
+                flags: .inaccessible,
+                children: [],
+                fileCount: 0,
+                accessTime: task.accessTime
+            )
+            context.queue.completeLeaf(
+                task: task, node: inaccessibleNode, options: context.options)
             return
         }
-        expand(task: task, entries: entries, context: context)
-    }
 
-    /// Turns a directory's entries into finished leaf nodes plus child tasks to traverse.
-    ///
-    /// Reading happens outside every lock; only the short handover at the end takes one.
-    private static func expand(
-        task: DirectoryTask, entries: [BulkEntry], context: ScanContext
-    ) {
-        var leaves: [FileNode] = []
-        leaves.reserveCapacity(entries.count)
-        var subdirectories: [DirectoryTask] = []
-        var directFileCount = 0
-        var directBytes: UInt64 = 0
+        if status == .cancelled || context.cancellation.isCancelled { return }
 
-        for entry in entries {
-            guard entry.isDirectory else {
-                if let node = leafNode(for: entry, context: context) {
-                    leaves.append(node)
-                    directFileCount += 1
-                    directBytes &+= node.size
-                }
-                continue
+        if case .partialError(let code) = status {
+            if reportsFailures {
+                let reason = String(cString: strerror(code))
+                FileHandle.standardError.write(
+                    Data("  PARTIAL_READ errno=\(code) \(reason) \(task.path)\n".utf8))
             }
-
-            let childPath =
-                task.path == "/" ? "/\(entry.name)" : "\(task.path)/\(entry.name)"
-            if context.options.excludedPaths.contains(childPath) { continue }
-
-            // A firmlink or mount point. Descending would either double-count (every
-            // firmlink under `/` mirrors content that also lives on the data volume) or
-            // stall on a remote share. Reported as a zero-size node so the location stays
-            // visible.
-            if context.boundaries.isBoundary(childPath) {
-                leaves.append(
-                    FileNode(
-                        name: entry.name, size: 0, kind: .directory,
-                        flags: .crossedDevice, fileCount: 0))
-                continue
-            }
-
-            subdirectories.append(
-                DirectoryTask(
-                    name: entry.name, path: childPath,
-                    accessTime: entry.accessTime, parent: task))
+            flags.insert(.inaccessible)
+            context.recordInaccessible()
         }
 
-        context.reporter.record(files: directFileCount, bytes: directBytes, path: task.path)
-        context.queue.finishExpansion(
-            of: task, leaves: leaves, subdirectories: subdirectories, flags: [],
-            context: context)
+        if directFileCount > 0 {
+            context.reporter.record(
+                files: directFileCount,
+                bytes: directBytes,
+                topLevelIndex: task.topLevelIndex,
+                path: task.path
+            )
+        }
+
+        if subdirectories.isEmpty {
+            // Fast path (~80% of all directories): build and sort the finished FileNode
+            // completely outside the global queue lock.
+            let node = FileNode.directory(
+                name: task.name,
+                rawChildren: retainedLeaves,
+                foldedSize: foldedSize,
+                foldedCount: foldedCount,
+                options: context.options,
+                flags: flags,
+                accessTime: task.accessTime
+            )
+            context.queue.completeLeaf(task: task, node: node, options: context.options)
+        } else {
+            context.queue.expandInternal(
+                task: task,
+                leaves: retainedLeaves,
+                foldedSize: foldedSize,
+                foldedCount: foldedCount,
+                subdirectories: subdirectories,
+                flags: flags
+            )
+        }
     }
 
-    /// Builds a node for a non-directory entry, applying hardlink/clone deduplication.
-    private static func leafNode(for entry: BulkEntry, context: ScanContext) -> FileNode? {
-        var size = entry.allocatedSize
+    /// Processes a non-directory entry. Small files below `threshold` are folded inline with
+    /// zero `String`, `Date`, or `FileNode` allocation (except `.uproject` markers needed by
+    /// Unreal project detection).
+    private static func consumeNonDirectory(
+        raw: RawBulkEntry,
+        threshold: UInt64,
+        context: ScanContext
+    ) -> (bytes: UInt64, retainedNode: FileNode?) {
+        var size = raw.allocatedSize
         var flags: FileNode.Flags = []
 
-        if entry.linkCount > 1 {
+        if raw.linkCount > 1 {
             let isFirstClaim = context.registry.claim(
-                device: entry.deviceID, fileID: entry.fileID, size: size)
+                device: raw.deviceID, fileID: raw.fileID, size: size)
             if !isFirstClaim {
-                // Already counted elsewhere. Keep the node visible so the file still appears
-                // where it lives, but contribute zero bytes so totals stay honest.
+                // Already counted elsewhere. Contribute zero bytes so totals stay honest.
                 size = 0
                 flags.insert(.deduplicated)
             }
         }
 
-        return FileNode(
-            name: entry.name,
+        // Fast path: fold small files without allocating String/Date/FileNode.
+        // `.uproject` files are retained so Unreal project detection sees them even when small.
+        if size < threshold && !raw.hasSuffix(".uproject") {
+            return (bytes: size, retainedNode: nil)
+        }
+
+        let node = FileNode(
+            name: raw.makeName(),
             size: size,
-            kind: entry.isSymlink ? .symlink : .file,
+            kind: raw.isSymlink ? .symlink : .file,
             flags: flags,
             fileCount: 1,
-            accessTime: entry.accessTime
+            accessTime: raw.makeAccessTime()
         )
+        return (bytes: size, retainedNode: node)
+    }
+}
+
+/// Lock-free cooperative cancellation token shared by all scanner workers.
+///
+/// Uses an `Atomic<Bool>` so reading `isCancelled` on every directory stays a plain shared
+/// cache-line load with zero cross-core lock contention.
+private final class ScanCancellation: Sendable {
+    private let cancelled = Atomic<Bool>(false)
+    private let queue: TraversalQueue
+
+    init(queue: TraversalQueue) {
+        self.queue = queue
+    }
+
+    var isCancelled: Bool {
+        cancelled.load(ordering: .relaxed)
+    }
+
+    func cancel() {
+        let (exchanged, _) = cancelled.compareExchange(
+            expected: false, desired: true, ordering: .acquiringAndReleasing)
+        if exchanged {
+            queue.cancel()
+        }
     }
 }
 
 /// Immutable state shared by every worker.
-private struct ScanContext: Sendable {
+private final class ScanContext: @unchecked Sendable {
     let options: ScanOptions
+    let excludedPaths: Set<String>
     let boundaries: VolumeBoundaries
     let registry: InodeRegistry
     let reporter: ProgressReporter
     let queue: TraversalQueue
+    let cancellation: ScanCancellation
+    private let inaccessibleLock = OSAllocatedUnfairLock(initialState: 0)
+
+    init(
+        options: ScanOptions,
+        excludedPaths: Set<String>,
+        boundaries: VolumeBoundaries,
+        registry: InodeRegistry,
+        reporter: ProgressReporter,
+        queue: TraversalQueue,
+        cancellation: ScanCancellation
+    ) {
+        self.options = options
+        self.excludedPaths = excludedPaths
+        self.boundaries = boundaries
+        self.registry = registry
+        self.reporter = reporter
+        self.queue = queue
+        self.cancellation = cancellation
+    }
+
+    func recordInaccessible() {
+        inaccessibleLock.withLock { $0 += 1 }
+    }
+
+    var inaccessibleCount: Int {
+        inaccessibleLock.withLock { $0 }
+    }
 }
 
 /// One directory awaiting traversal, and the partial node being assembled for it.
 ///
-/// Every field is mutated only under `TraversalQueue`'s lock, which is why this is a bare
-/// class with no synchronisation of its own — two locks over the same data would be a
-/// deadlock waiting to happen, and the critical sections are far shorter than the directory
-/// read they sit between.
+/// Mutable fields are touched only under `TraversalQueue`'s lock until `outstanding` hits
+/// zero, at which point the single completing worker detaches them and builds the immutable
+/// `FileNode` outside the lock.
 private final class DirectoryTask: @unchecked Sendable {
     let name: String
     let path: String
     let accessTime: Date?
     let parent: DirectoryTask?
+    let topLevelIndex: Int
 
-    /// Finished children: leaf nodes from this directory, plus each subdirectory's node as
-    /// it completes. Order is not meaningful — `FileNode.directory` sorts by size.
     var children: [FileNode] = []
-    /// Subdirectories pushed but not yet finished. The node is built when this reaches zero.
+    var foldedSize: UInt64 = 0
+    var foldedCount = 0
     var outstanding = 0
-    /// Whether this directory's own entries have been read, so a task with no subdirectories
-    /// is not mistaken for one whose children have all completed already.
     var expanded = false
     var flags: FileNode.Flags = []
     var finishedNode: FileNode?
 
-    init(name: String, path: String, accessTime: Date?, parent: DirectoryTask?) {
+    init(
+        name: String,
+        path: String,
+        accessTime: Date?,
+        parent: DirectoryTask?,
+        topLevelIndex: Int
+    ) {
         self.name = name
         self.path = path
         self.accessTime = accessTime
         self.parent = parent
+        self.topLevelIndex = topLevelIndex
     }
 }
 
-/// A shared stack of directories and the pool of workers that drains it.
+/// Per-top-level LIFO stacks drained in round-robin order by the worker pool.
 ///
-/// A stack rather than a queue: taking the most recently discovered directory keeps a worker
-/// near the subtree it just read, which is both better for locality and much cheaper in
-/// memory, since a breadth-first order would hold every directory of a level at once.
-///
-/// Balance comes for free. A worker that finishes a small subtree immediately takes more
-/// work from the stack, so the lopsidedness that defeats per-level fan-out — one subtree
-/// holding two thirds of the disk — costs nothing here.
+/// Using a LIFO stack *per top-level subtree* keeps workers depth-first inside each subtree
+/// (good cache locality and low peak memory) while round-robin across buckets prevents deep
+/// system trees (`usr`, `System`, `private`) from burying `Users` and `Applications` at the
+/// bottom of a single global stack. All `FileNode.directory` construction and sorting runs
+/// outside `condition`'s lock so workers never stall behind a sibling's sort.
 private final class TraversalQueue: @unchecked Sendable {
+    private static let maxBuckets = 32
+
     private let condition = NSCondition()
-    private var stack: [DirectoryTask] = []
+    private var buckets: [[DirectoryTask]] = [[]]
+    private var nextBucketCursor = 0
+    private var totalQueued = 0
     private var complete = false
+    private var cancelled = false
     private var processed = 0
     private var peakDepth = 0
 
-    /// Runs `body` on `workerCount` threads until the root directory has been assembled.
-    func run(workerCount: Int, body: @escaping @Sendable (DirectoryTask) -> Void) {
+    /// Allocates one LIFO bucket per top-level subtree (capped at `maxBuckets`) before the
+    /// root expands.
+    func configureBuckets(count: Int) {
         condition.lock()
-        let alreadyDone = complete
+        let bucketCount = max(1, min(count, Self.maxBuckets))
+        buckets = Array(repeating: [], count: bucketCount)
+        nextBucketCursor = 0
+        totalQueued = 0
+        condition.unlock()
+    }
+
+    private func bucketIndex(for topLevelIndex: Int) -> Int {
+        guard topLevelIndex >= 0 else { return 0 }
+        return min(topLevelIndex, buckets.count - 1)
+    }
+
+    /// Runs `body` on `workerCount` threads until the root directory is assembled or cancelled.
+    /// Each worker owns one 64 KB `getattrlistbulk` buffer reused across every directory it reads.
+    func run(
+        workerCount: Int,
+        body: @escaping @Sendable (DirectoryTask, UnsafeMutableRawPointer) -> Void
+    ) {
+        condition.lock()
+        let alreadyDone = complete || cancelled
         condition.unlock()
         guard !alreadyDone else { return }
 
         let group = DispatchGroup()
         for _ in 0..<max(1, workerCount) {
             DispatchQueue.global(qos: .userInitiated).async(group: group) { [self] in
-                while let task = nextTask() { body(task) }
+                let workerBuffer = BulkDirectoryReader.allocateBuffer()
+                defer { workerBuffer.deallocate() }
+                while let task = nextTask() {
+                    body(task, workerBuffer)
+                }
             }
         }
         group.wait()
     }
 
-    /// Blocks until work is available, or returns nil once the whole tree is assembled.
-    ///
-    /// An empty stack is not a termination condition: another worker may still be reading a
-    /// directory that is about to push more. Only the root's completion ends the run.
+    func cancel() {
+        condition.lock()
+        cancelled = true
+        for index in buckets.indices {
+            buckets[index].removeAll(keepingCapacity: false)
+        }
+        totalQueued = 0
+        condition.broadcast()
+        condition.unlock()
+    }
+
     private func nextTask() -> DirectoryTask? {
         condition.lock()
         defer { condition.unlock() }
         while true {
-            if complete { return nil }
-            if let task = stack.popLast() {
-                processed += 1
-                return task
+            if complete || cancelled { return nil }
+            if totalQueued > 0 {
+                let count = buckets.count
+                for offset in 0..<count {
+                    let index = (nextBucketCursor + offset) % count
+                    if let task = buckets[index].popLast() {
+                        nextBucketCursor = (index + 1) % count
+                        totalQueued -= 1
+                        processed += 1
+                        return task
+                    }
+                }
             }
             condition.wait()
         }
     }
 
-    /// Records a directory's contents, queues its subdirectories, and finalises whatever
-    /// that completes — possibly cascading all the way to the root.
-    func finishExpansion(
-        of task: DirectoryTask,
+    /// Registers an internal directory's leaves and pushes its subdirectories onto the
+    /// appropriate top-level bucket. Because `subdirectories` is non-empty, `task` cannot
+    /// finalize yet — no sorting runs here.
+    func expandInternal(
+        task: DirectoryTask,
         leaves: [FileNode],
+        foldedSize: UInt64,
+        foldedCount: Int,
         subdirectories: [DirectoryTask],
-        flags: FileNode.Flags,
-        context: ScanContext
+        flags: FileNode.Flags
     ) {
         condition.lock()
-        defer { condition.unlock() }
-
-        task.children.append(contentsOf: leaves)
-        task.flags = flags
+        guard !cancelled else {
+            condition.unlock()
+            return
+        }
+        if !leaves.isEmpty {
+            task.children.append(contentsOf: leaves)
+        }
+        task.foldedSize &+= foldedSize
+        task.foldedCount += foldedCount
+        task.flags.formUnion(flags)
         task.expanded = true
         task.outstanding += subdirectories.count
 
-        if !subdirectories.isEmpty {
-            stack.append(contentsOf: subdirectories)
-            peakDepth = max(peakDepth, stack.count)
-            condition.broadcast()
+        if task.parent == nil {
+            // Root expansion: place each top-level directory in its own bucket, reversing
+            // so any entries sharing the final overflow bucket still pop in priority order.
+            for subdir in subdirectories.reversed() {
+                buckets[bucketIndex(for: subdir.topLevelIndex)].append(subdir)
+            }
+        } else {
+            let index = bucketIndex(for: task.topLevelIndex)
+            buckets[index].append(contentsOf: subdirectories)
         }
-
-        finalizeChain(from: task, options: context.options)
+        totalQueued += subdirectories.count
+        peakDepth = max(peakDepth, totalQueued)
+        condition.broadcast()
+        condition.unlock()
     }
 
-    /// Walks upward building finished nodes while each parent's last child is done.
-    ///
-    /// Iterative rather than recursive: the chain is as deep as the directory tree, and a
-    /// deeply nested path should not risk the stack.
-    private func finalizeChain(from start: DirectoryTask, options: ScanOptions) {
-        var current: DirectoryTask? = start
-        while let task = current,
-            task.expanded, task.outstanding == 0, task.finishedNode == nil
-        {
-            let node = FileNode.directory(
-                name: task.name,
-                rawChildren: task.children,
-                options: options,
-                flags: task.flags,
-                accessTime: task.accessTime
-            )
-            task.finishedNode = node
-            // Release the children now the node owns them; on a full-volume scan this is
-            // millions of nodes that would otherwise be retained twice until the scan ends.
-            task.children = []
+    /// Attaches a finished `FileNode` to its parent and climbs upward, building each newly
+    /// completed ancestor's `FileNode` **outside** the queue lock.
+    func completeLeaf(task: DirectoryTask, node: FileNode, options: ScanOptions) {
+        var currentTask = task
+        var finishedNode = node
 
-            guard let parent = task.parent else {
-                complete = true
-                condition.broadcast()
+        while true {
+            var readyToBuild: (
+                task: DirectoryTask,
+                children: [FileNode],
+                foldedSize: UInt64,
+                foldedCount: Int,
+                flags: FileNode.Flags
+            )?
+
+            condition.lock()
+            if cancelled {
+                condition.unlock()
                 return
             }
-            parent.children.append(node)
+
+            guard let parent = currentTask.parent else {
+                currentTask.finishedNode = finishedNode
+                complete = true
+                condition.broadcast()
+                condition.unlock()
+                return
+            }
+
+            parent.children.append(finishedNode)
             parent.outstanding -= 1
-            current = parent
+
+            if parent.expanded && parent.outstanding == 0 {
+                // This worker owns finalisation of `parent`. Detach its child array under the
+                // lock so the sort and node construction run completely lock-free.
+                readyToBuild = (
+                    task: parent,
+                    children: parent.children,
+                    foldedSize: parent.foldedSize,
+                    foldedCount: parent.foldedCount,
+                    flags: parent.flags
+                )
+                parent.children = []
+            }
+            condition.unlock()
+
+            guard let build = readyToBuild else { return }
+
+            finishedNode = FileNode.directory(
+                name: build.task.name,
+                rawChildren: build.children,
+                foldedSize: build.foldedSize,
+                foldedCount: build.foldedCount,
+                options: options,
+                flags: build.flags,
+                accessTime: build.task.accessTime
+            )
+            currentTask = build.task
         }
     }
 
