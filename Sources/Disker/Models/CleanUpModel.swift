@@ -195,7 +195,7 @@ final class CleanUpModel {
     private var runProcess: MoleProcess?
     /// Set by Stop during a move to the Trash; checked between items.
     private var removalStop: StopFlag?
-    /// Cancels the password prompt or Homebrew, whichever a run is waiting on.
+    /// Cancels the password prompt, Homebrew or launchctl, whichever a run is waiting on.
     private var cancelHelper: (() -> Void)?
     private var logOffset: UInt64 = 0
     /// The settings files as last read, to notice a change made outside Disker.
@@ -644,7 +644,9 @@ final class CleanUpModel {
         let identities = preview.identities
 
         Task { [weak self] in
-            if operation == .uninstall { await Self.unloadUserLaunchAgents(targets) }
+            if operation == .uninstall {
+                await self?.runHelper { await Self.unloadUserLaunchAgents(targets) }
+            }
             let report: @Sendable (RemovalTarget, Bool) -> Void = { target, moved in
                 Task { @MainActor in self?.absorbRemoval(target, moved: moved, for: operation) }
             }
@@ -740,6 +742,7 @@ final class CleanUpModel {
     private nonisolated static func unloadUserLaunchAgents(_ targets: [RemovalTarget]) async {
         let agents = NSHomeDirectory() + "/Library/LaunchAgents/"
         for target in targets where target.path.hasPrefix(agents) && target.path.hasSuffix(".plist") && !target.needsAdmin {
+            if Task.isCancelled { return }
             let process = MoleProcess(
                 executable: "/bin/launchctl", arguments: ["bootout", "gui/\(getuid())", target.path],
                 environment: ["PATH": "/usr/bin:/bin"], workingDirectory: "/")
@@ -872,7 +875,7 @@ final class CleanUpModel {
         Task { await loadHistory() }
     }
 
-    /// Runs the password prompt or Homebrew so that Stop can cancel it.
+    /// Runs the password prompt, Homebrew or launchctl so that Stop can cancel it.
     private func runHelper<Result: Sendable>(
         _ work: @escaping @Sendable () async -> Result
     ) async -> Result {
