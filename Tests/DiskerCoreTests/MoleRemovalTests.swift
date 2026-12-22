@@ -378,9 +378,10 @@ private final class Counter: @unchecked Sendable {
 @Suite("Administrator steps", .serialized)
 struct AdminStepTests {
 
-    private func runAsUser(_ steps: [AdminStep]) async throws -> [Bool?] {
+    /// Runs the script without root. `permit` defaults to a path that always exists.
+    private func runAsUser(_ steps: [AdminStep], permit: String = "/") async throws -> [Bool?] {
         let process = MoleProcess(
-            executable: "/bin/sh", arguments: ["-c", AdminScript.script(for: steps)],
+            executable: "/bin/sh", arguments: ["-c", AdminScript.script(for: steps, permit: permit)],
             environment: ["PATH": "/usr/bin:/bin"], workingDirectory: "/")
         let output = try await process.run()
         return AdminScript.results(in: output.stdout, count: steps.count)
@@ -390,6 +391,34 @@ struct AdminStepTests {
     func results() {
         #expect(AdminScript.results(in: "DISKER_STEP_OK 0\nDISKER_STEP_FAIL 2\nnoise\nDISKER_STEP_OK 9\n", count: 3)
             == [true, nil, false])
+    }
+
+    @Test("After Stop, no administrator step starts, even once the password is entered")
+    func stopWithdrawsPermit() async throws {
+        let box = try Sandbox()
+        defer { box.remove() }
+        let permit = try box.file("It's a permit")
+        let kept = box.root + "/kept"
+        let steps = [
+            AdminStep(id: "a", title: "A", command: "rm \(MoleConfiguration.shellQuoted(permit))"),
+            AdminStep(id: "b", title: "B", command: "touch \(MoleConfiguration.shellQuoted(kept))"),
+        ]
+        // The first step stands in for a Stop pressed while it runs.
+        #expect(try await runAsUser(steps, permit: permit) == [true, nil])
+        #expect(!box.exists(kept))
+        #expect(try await runAsUser(steps, permit: permit) == [nil, nil])
+        #expect(!box.exists(kept))
+    }
+
+    @Test("Stopped before it starts, the administrator prompt never opens")
+    func cancelledBeforePrompt() async {
+        let task = Task {
+            // Holds until the cancellation below has landed, so nothing is ever launched.
+            while !Task.isCancelled { await Task.yield() }
+            return await AdminScript.run([AdminStep(id: "a", title: "A", command: "true")], prompt: "Test")
+        }
+        task.cancel()
+        #expect(await task.value == .stopped)
     }
 
     @Test("The Trash move runs without anything spliced in, and never overwrites")

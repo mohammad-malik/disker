@@ -195,6 +195,8 @@ final class CleanUpModel {
     private var runProcess: MoleProcess?
     /// Set by Stop during a move to the Trash; checked between items.
     private var removalStop: StopFlag?
+    /// Cancels the password prompt or Homebrew, whichever a run is waiting on.
+    private var cancelHelper: (() -> Void)?
     private var logOffset: UInt64 = 0
     /// The settings files as last read, to notice a change made outside Disker.
     private var knownFingerprints: (whitelist: MoleConfigFile.Fingerprint?, purgePaths: MoleConfigFile.Fingerprint?)?
@@ -565,9 +567,10 @@ final class CleanUpModel {
         }
         Task { [weak self] in
             let titles = steps.map(\.phrase).formatted(.list(type: .and))
-            let result = await AdminScript.run(
-                steps, prompt: "Disker needs an administrator to \(titles) for Optimize.")
-            guard let self else { return }
+            guard let result = await self?.runHelper({
+                await AdminScript.run(
+                    steps, prompt: "Disker needs an administrator to \(titles) for Optimize.")
+            }), let self else { return }
             let results = Self.adminResults(for: steps, result)
             self.updateRunning(operation) {
                 $0.isWaitingForAdmin = false
@@ -594,6 +597,8 @@ final class CleanUpModel {
                 }
             case .cancelled:
                 status = .skipped("The password prompt was cancelled.")
+            case .stopped:
+                status = .skipped("You stopped. If you had already entered the password, it may have run.")
             case .failed(let message):
                 status = .skipped(message)
             }
@@ -654,13 +659,21 @@ final class CleanUpModel {
             }
 
             var homebrew: [HomebrewResult] = []
+            var homebrewStopped = false
             let movedPaths = Set(outcome.moved.map { RemovalGuard.canonicalPath($0.path) })
             for app in apps where app.isHomebrew && movedPaths.contains(RemovalGuard.canonicalPath(app.path)) {
-                self.updateRunning(operation) { $0.currentStep = "Updating Homebrew's list for \(app.name)" }
-                let problem = await HomebrewCask.forget(token: app.uninstallName)
+                var problem: String? = "Stopped before Homebrew was asked."
+                if !stop.isSet {
+                    self.updateRunning(operation) { $0.currentStep = "Updating Homebrew's list for \(app.name)" }
+                    let token = app.uninstallName
+                    problem = await self.runHelper { await HomebrewCask.forget(token: token) }
+                }
+                if stop.isSet, problem != nil { homebrewStopped = true }
                 homebrew.append(HomebrewResult(name: app.name, token: app.uninstallName, problem: problem))
             }
-            self.finishRemoval(operation, outcome: outcome, adminResults: adminResults, homebrew: homebrew, started: started)
+            self.finishRemoval(
+                operation, outcome: outcome, adminResults: adminResults, homebrew: homebrew,
+                homebrewStopped: homebrewStopped, started: started)
         }
     }
 
@@ -685,8 +698,22 @@ final class CleanUpModel {
         let steps = AdminScript.trashSteps(
             for: allowed, trash: NSHomeDirectory() + "/.Trash", userID: getuid())
         let noun = allowed.count == 1 ? "1 item that belongs to the system" : "\(allowed.count) items that belong to the system"
-        let result = await AdminScript.run(steps, prompt: "Disker needs an administrator to move \(noun) to the Trash.")
+        let result = await runHelper {
+            await AdminScript.run(steps, prompt: "Disker needs an administrator to move \(noun) to the Trash.")
+        }
         updateRunning(operation) { $0.isWaitingForAdmin = false }
+        if result == .stopped {
+            // The script's report is lost, so the disk says which items had already gone.
+            for target in allowed {
+                if FileIdentity.capture(target.path) == nil {
+                    outcome.moved.append(target)
+                    absorbRemoval(target, moved: true, for: operation)
+                } else {
+                    outcome.notReached.append(target)
+                }
+            }
+            return []
+        }
         let results = Self.adminResults(for: steps, result)
         for (target, step) in zip(allowed, results) {
             switch step.status {
@@ -729,14 +756,14 @@ final class CleanUpModel {
 
     private func finishRemoval(
         _ operation: MoleOperation, outcome: RemovalOutcome, adminResults: [AdminStepResult],
-        homebrew: [HomebrewResult], started: Date
+        homebrew: [HomebrewResult], homebrewStopped: Bool, started: Date
     ) {
         removalStop = nil
         gate.endRun()
         guard case .running(let progress) = phases[operation] else { return }
         var result = RunOutcome(
             operation: operation, preview: progress.preview, tally: progress.tally, summary: nil,
-            started: started, finished: Date(), wasStopped: !outcome.notReached.isEmpty,
+            started: started, finished: Date(), wasStopped: !outcome.notReached.isEmpty || homebrewStopped,
             failure: nil, log: Self.removalLog(outcome, homebrew: homebrew))
         result.removal = outcome
         result.adminResults = adminResults
@@ -824,8 +851,7 @@ final class CleanUpModel {
                 MoleReportCache.shared.clear()
                 headline = nil
                 headlineCheckedAt = nil
-                let trash = NSHomeDirectory() + "/.Trash"
-                if whitelistMatcher?.protects(trash) != true { onTrashMayHaveBeenEmptied?() }
+                clearUndoUnlessTrashIsProtected()
             }
         }
         AccessibilityNotification.Announcement(
@@ -840,19 +866,36 @@ final class CleanUpModel {
         Task { await loadHistory() }
     }
 
+    /// Runs the password prompt or Homebrew so that Stop can cancel it.
+    private func runHelper<Result: Sendable>(
+        _ work: @escaping @Sendable () async -> Result
+    ) async -> Result {
+        let task = Task { await work() }
+        cancelHelper = { task.cancel() }
+        defer { cancelHelper = nil }
+        if let running = gate.runningOperation, case .running(let progress) = phases[running],
+            progress.isStopping
+        {
+            task.cancel()
+        }
+        return await task.value
+    }
+
     /// Stops the real run, whichever tool is showing. A move to the Trash stops after the
-    /// item in hand; Optimize waiting on the password prompt stops before Mole starts.
+    /// item in hand; a password prompt closes, and Homebrew is interrupted.
     func stopRun() {
         guard let running = gate.runningOperation else { return }
         updateRunning(running) { $0.isStopping = true }
         runProcess?.stop()
         removalStop?.set()
+        cancelHelper?()
     }
 
     /// Stops a run in progress, for when the app quits.
     func terminateForQuit() {
         runProcess?.stop()
         removalStop?.set()
+        cancelHelper?()
         stopPreview()
     }
 
@@ -906,7 +949,13 @@ final class CleanUpModel {
         // bookkeeping applies: Disker's undo entries may point at files that are gone,
         // and the cached figure describes a disk that is about to change.
         headline = nil
-        onTrashMayHaveBeenEmptied?()
+        clearUndoUnlessTrashIsProtected()
+    }
+
+    /// Clean empties the Trash unless the whitelist protects it. When the whitelist can't be
+    /// read, assume it was emptied.
+    private func clearUndoUnlessTrashIsProtected() {
+        if !isProtected(NSHomeDirectory() + "/.Trash") { onTrashMayHaveBeenEmptied?() }
     }
 
     /// The command a handoff would run, for showing before it does.

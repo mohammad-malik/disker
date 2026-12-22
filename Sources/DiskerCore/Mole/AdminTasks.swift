@@ -37,9 +37,15 @@ public enum AdminScript {
     static let failMarker = "DISKER_STEP_FAIL"
 
     /// A script that runs each step in its own subshell and reports it.
-    public static func script(for steps: [AdminStep]) -> String {
+    ///
+    /// `permit` is a file Disker creates before asking for the password and deletes on Stop.
+    /// Disker can't signal a script running as root, so each step looks for it first: once it
+    /// is gone nothing more starts, even if the password is entered afterwards.
+    static func script(for steps: [AdminStep], permit: String) -> String {
+        let permit = MoleConfiguration.shellQuoted(permit)
         var lines = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "export PATH"]
         for (index, step) in steps.enumerated() {
+            lines.append("[ -e \(permit) ] || exit 0")
             lines.append("if ( \(step.command) ) </dev/null >/dev/null 2>&1; then echo \(okMarker) \(index); else echo \(failMarker) \(index); fi")
         }
         return lines.joined(separator: "\n") + "\n"
@@ -101,16 +107,26 @@ public enum AdminScript {
         case finished([Bool?])
         /// The user pressed Cancel in the password prompt.
         case cancelled
+        /// Stop was pressed first. Steps not yet started won't run, but one already under way
+        /// as root may have finished, and its report is lost.
+        case stopped
         case failed(String)
     }
 
     /// Runs `steps` as root after macOS asks for an administrator's password.
     ///
     /// The script and the prompt go to `osascript` as arguments, never spliced into
-    /// AppleScript source, so no path or name can change what runs.
+    /// AppleScript source, so no path or name can change what runs. Cancelling the calling
+    /// task closes the prompt and keeps any step that hasn't started from running.
     public static func run(_ steps: [AdminStep], prompt: String) async -> RunResult {
         guard !steps.isEmpty else { return .finished([]) }
-        let script = script(for: steps)
+        let permit = FileManager.default.temporaryDirectory
+            .appendingPathComponent("disker-admin-\(UUID().uuidString)").path
+        guard FileManager.default.createFile(atPath: permit, contents: nil) else {
+            return .failed("Disker couldn't prepare the administrator step.")
+        }
+        defer { unlink(permit) }
+        let script = script(for: steps, permit: permit)
         let process = MoleProcess(
             executable: "/usr/bin/osascript",
             arguments: [
@@ -123,18 +139,22 @@ public enum AdminScript {
             workingDirectory: "/")
         let output: MoleProcess.Output
         do {
-            output = try await process.run()
+            output = try await withTaskCancellationHandler {
+                try await process.run()
+            } onCancel: {
+                unlink(permit)
+            }
         } catch {
             return .failed(error.localizedDescription)
         }
         if output.termination == .exited(0) {
             return .finished(results(in: output.stdout, count: steps.count))
         }
+        if output.wasStopped { return .stopped }
         // -128 is AppleScript's "User canceled."
         if output.stderr.contains("-128") || output.stderr.lowercased().contains("user canceled") {
             return .cancelled
         }
-        if output.wasStopped { return .cancelled }
         let message = output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
         return .failed(message.isEmpty ? "The administrator step didn't finish." : message)
     }
@@ -240,7 +260,8 @@ public enum HomebrewCask {
 
     /// Runs `brew uninstall --cask` for one token. Returns nil on success, or why it failed.
     /// Never prompts: with no terminal, a step inside the cask that needs `sudo` fails
-    /// rather than asking, and the failure is reported.
+    /// rather than asking, and the failure is reported. Cancelling the calling task
+    /// interrupts Homebrew as Control-C would.
     public static func forget(token: String) async -> String? {
         guard let arguments = uninstallArguments(token: token) else {
             return "Homebrew's name for it isn't one Disker can pass on."
@@ -259,6 +280,7 @@ public enum HomebrewCask {
         do {
             let output = try await process.run()
             if output.termination == .exited(0) { return nil }
+            if output.wasStopped { return "Stopped before Homebrew finished." }
             let text = ANSIStripper.plainText(output.stderr.isEmpty ? output.stdout : output.stderr)
             return MoleClient.tail(of: text, lines: 2).isEmpty
                 ? "Homebrew couldn't finish." : MoleClient.tail(of: text, lines: 2)

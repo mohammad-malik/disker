@@ -17,6 +17,7 @@
 - You can protect a location from the review list, and edit Mole's protected locations and
   project folders in Disker.
 - Quitting while Mole is cleaning asks first.
+- Stop also closes the password prompt and interrupts Homebrew.
 
 ### Speed
 

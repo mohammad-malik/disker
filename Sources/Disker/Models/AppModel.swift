@@ -570,8 +570,7 @@ final class AppModel {
             updateWindowSubtitle()
 
             let analyzeStarted = ContinuousClock.now
-            let analyzed = await Self.analyzeOffMain(result)
-            guard generation == treeGeneration else { return }
+            guard let analyzed = await analyzeLoadedTree(generation: generation) else { return }
 
             let analyzeMs = Self.elapsedMilliseconds(since: analyzeStarted)
             Self.perfLog.info(
@@ -635,8 +634,9 @@ final class AppModel {
                 recommendations = []
                 recommendationsPending = true
                 Task { [weak self] in
-                    let analyzed = await Self.analyzeOffMain(previous)
-                    guard let self, generation == self.treeGeneration else { return }
+                    guard let self,
+                        let analyzed = await self.analyzeLoadedTree(generation: generation)
+                    else { return }
                     self.recommendations = analyzed
                     self.previousRecommendations = analyzed
                     self.previousHasRecommendations = true
@@ -731,6 +731,18 @@ final class AppModel {
         case .idle:
             windowSubtitle = ""
         }
+    }
+
+    /// Recommendations for the loaded tree as it is when the analysis ends. A deletion, undo
+    /// or background re-measure while it ran changed that tree, so it goes again rather than
+    /// bring back suggestions for things already gone. Nil once a newer scan has taken over.
+    private func analyzeLoadedTree(generation: Int) async -> [Recommendation]? {
+        while generation == treeGeneration, !isScanning, case .loaded(let result) = scanState {
+            let revision = treeRevision
+            let analyzed = await Self.analyzeOffMain(result)
+            if generation == treeGeneration, revision == treeRevision { return analyzed }
+        }
+        return nil
     }
 
     private nonisolated static func analyzeOffMain(_ result: ScanResult) async
@@ -943,16 +955,10 @@ final class AppModel {
     /// Re-runs the suggestions on the tree already loaded, after the Mole whitelist changed.
     /// Mole coordination only: the analysis itself is the recommendation pipeline's.
     private func reanalyzeAfterMoleSettingsChange() {
-        guard case .loaded(let result) = scanState, !isScanning else { return }
+        guard case .loaded = scanState, !isScanning else { return }
         let generation = treeGeneration
-        let revision = treeRevision
         Task {
-            let analyzed = await Self.analyzeOffMain(result)
-            // A trash or undo while this ran changed the tree it analysed: drop the result
-            // rather than bring back suggestions for things already gone.
-            guard generation == treeGeneration, revision == treeRevision,
-                case .loaded = scanState, !isScanning
-            else { return }
+            guard let analyzed = await analyzeLoadedTree(generation: generation) else { return }
             recommendations = analyzed
             previousRecommendations = analyzed
             previousHasRecommendations = true
@@ -1237,7 +1243,11 @@ final class AppModel {
         // pass recomputes these properly; this only stops the list advertising a path that
         // no longer exists in the meantime.
         let deleted = path(joining: components)
-        recommendations.removeAll { $0.path == deleted || $0.path.hasPrefix(deleted + "/") }
+        // While they are still being worked out there is nothing to remove, and assigning the
+        // empty list would read as "no suggestions".
+        if !recommendationsPending {
+            recommendations.removeAll { $0.path == deleted || $0.path.hasPrefix(deleted + "/") }
+        }
 
         adopt(root: root, from: result)
         return removed
@@ -1427,6 +1437,8 @@ final class AppModel {
             "Timing subtree_reconcile_ms=\(ms) targets=\(targets.count)"
         )
 
+        // An analysis of the tree this replaces must not land on top of it.
+        treeRevision += 1
         let components = rootComponents
         previousLoadedResult = reconciledResult
         previousRecommendations = analyzed
