@@ -19,8 +19,9 @@ system setting, or you can pin one in Settings.</sub>
   is biggest inside. Follow the breadcrumb back out.
 - **Suggestions you can trust.** Caches, build leftovers, old installers — sorted by how safe
   they are to remove, with the risky ones marked for review rather than mixed in.
-- **One-button cleanup.** Hand the job to [Mole](https://github.com/tw93/mole) without leaving
-  the window, or delete things yourself. Everything goes to the Trash, and ⌘Z puts it back.
+- **Clean Up.** Clear caches, build folders and old installers, uninstall apps, and run
+  maintenance with [Mole](https://github.com/tw93/mole), without opening Terminal. You see the
+  list before anything is removed.
 - **Debloat macOS.** Turn off Apple Intelligence and delete its models (often 6–7 GB), plus
   analytics, ads and other extras, with [RemoveMacAI](https://github.com/omlahore/RemoveMacAI)
   built in. You review every change first, and every change can be undone.
@@ -46,15 +47,15 @@ works without it.
 
 ## Using it
 
-Disker scans your startup disk when you open it — a few seconds for a full volume — and
-remembers the result, so it opens instantly next time. Press ⌘R whenever you want fresh numbers.
+Disker scans your startup disk every time you open it, and the chart fills in as it goes, so the
+numbers are always current. Press ⌘R to scan again.
 
 - **Click a slice** to zoom in; use the breadcrumb at the top to come back out.
 - **Switch disks** with the drive button in the toolbar.
 - **Recommendations** in the sidebar groups what's worth removing by how safe it is, with the
   biggest wins at the top of each group.
-- **Clean with Mole** opens the cleanup options. Start with **Preview** — it shows exactly what
-  would be removed without touching anything.
+- **Clean Up** in the sidebar holds the cleanup tools. Each starts with a preview, which shows
+  what would be removed without touching anything.
 
 ## Is it going to delete something important?
 
@@ -63,7 +64,11 @@ Not on its own. Disker never removes anything unless you tell it to, and there i
 
 When you do delete something:
 
-- **It goes to the Trash**, not straight to oblivion. ⌘Z undoes it.
+- **Most things go to the Trash.** What you delete from the chart, the inspector or
+  Recommendations can be undone with ⌘Z. Installers and uninstalled apps can be put back from
+  the Trash.
+- **Clean and build folders are the exception.** Mole deletes those permanently, and Clean also
+  empties your Trash unless you protect it. Disker says so and asks before it runs either.
 - **Installed software is never suggested.** Disker knows the difference between a project's
   `node_modules` and the folder your globally installed command-line tools live in, and won't
   offer the latter.

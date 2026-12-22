@@ -67,13 +67,13 @@ brew install mole
 ```
 
 It is optional. Without it, scanning, the sunburst, recommendations, and in-app deletion all
-work normally; the Mole panel reports that it is not installed.
+work normally; Clean Up reports that it is not installed.
 
 ## Uninstalling
 
 ```sh
 rm -rf /Applications/Disker.app
-rm -rf ~/Library/Application\ Support/Disker    # cached scans
+rm -rf ~/Library/Application\ Support/Disker    # cached cleanup preview
 ```
 
 Also remove Disker from the Full Disk Access list in System Settings.

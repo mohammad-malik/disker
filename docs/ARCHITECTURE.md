@@ -117,8 +117,15 @@ awk '/^OPEN /{sub(/^OPEN /,"");o[$0]++} /^DONE /{sub(/^DONE /,"");d[$0]++} \
 Deleting the wrong thing is the failure mode that matters here, so the rules are explicit and
 tested. `SafetyPolicy` is the enforcement point.
 
-- Everything removed goes through `FileManager.trashItem` and registers with `UndoManager`. No
-  code path calls `unlink`, `removeItem`, or `rm -rf`.
+- Everything removed from the chart, inspector and Recommendations goes through
+  `FileManager.trashItem` and registers with `UndoManager`. The one `removeItem` on user files is
+  Empty Trash.
+- Installers and Uninstall move files to the Trash too (`MoleRemoval`), and only paths their
+  preview listed whose identity has not changed since. `RemovalGuard` refuses system folders
+  whatever the preview says.
+- **Mole's Clean and Purge delete permanently**, and Clean empties the Trash unless it is
+  protected. `MoleRunGate` allows a run only against a recent preview taken with the same options
+  and the same Mole settings files, and the confirmation says the deletion is permanent.
 - **Installed software is never suggested.** Global package-manager roots are excluded:
   `/opt/homebrew/lib/node_modules`, `~/.bun/install/global`, nvm/volta/asdf/rbenv/pyenv version
   directories, Homebrew's Cellar, and others. An early version offered to delete the directory
@@ -138,53 +145,28 @@ too, which pruned the entire home directory from the results.
 Mole is a separate process, located on `PATH` and never bundled. See
 [THIRD-PARTY.md](THIRD-PARTY.md) for why that boundary matters legally.
 
-**The cleanup preview is cached, because it is the slowest thing Disker does.**
-`mole clean --dry-run` takes about **98 seconds** against Mole 1.43.1 — longer than a full
-scan of the same disk — and it used to run on every launch, so the recommendations bar read
-"Checking with Mole…" for a minute and a half while competing with the scan that had just
-started. There is no cheaper way to ask: Mole exposes no JSON form of the preview, `analyze`
-answers a different question (disk usage, which Disker already computes itself), and
-`history --json` reports past cleanups rather than a forecast. So the cost is inherent and the
-only lever is frequency. `MoleReportCache` keeps the last preview for 24 hours — roughly the
-timescale on which caches and build artifacts actually accumulate — shows it immediately with
-its age, and re-runs only when stale, when the user presses Refresh, or after an actual
-cleanup has invalidated it. Failed parses are deliberately not cached, so one transient
-failure cannot pin "couldn't read Mole's output" on screen for a day.
+**Mole never runs at launch.** A preview is slow and competes with the scan, so it starts only
+when the user asks. `MoleReportCache` keeps the last figure for display, with its age; a run
+always needs a fresh preview.
 
-**Mole needs a pty, not a pipe.** It checks `isatty` and will not prompt otherwise, so
-`PseudoTerminal` runs it under `forkpty(3)`.
+**Mole needs no terminal.** `MoleProcess` starts it with standard input on `/dev/null`, which
+puts every command on its non-interactive path, and reads its output through pipes. Where that
+path cannot finish the job, Disker does the last step itself:
+
+| Tool | Who does the work |
+| --- | --- |
+| Clean, Purge | Mole |
+| Installers | `InstallerScanner` finds them, `MoleRemoval` moves the ticked ones to the Trash |
+| Uninstall | Mole's dry run is the plan, `MoleRemoval` moves those rows to the Trash |
+| Optimize | Mole, plus `AdminTasks` for the steps that need an administrator |
+
+Administrator steps go through macOS's own password prompt, so Disker never sees the password.
+Clean's system caches are the one job Mole does only with a terminal, so `MoleHandoff` offers it
+there as an option.
 
 Note when debugging that `mole` is a Bash script; the process that actually appears is
 `.../libexec/bin/clean.sh`, so that is what to match on when checking whether a preview is
 running.
-
-**Its output needs emulating, not stripping.** Mole redraws in place with carriage returns and
-cursor addressing; stripping ANSI escapes and appending stacks every frame on top of the last.
-`TerminalEmulator` maintains a real character grid with bounded scrollback, and ignores the
-alternate screen buffer for history so a menu's repaints do not accumulate.
-
-**The child of a fork may not allocate.** Between `fork` and `exec` the child has one thread
-but inherits every lock the others held at that instant — including the allocator's, whose
-owning thread does not exist in the child to release it. Only async-signal-safe calls are
-legal there, so argv and envp are built *before* the fork and the child does nothing but
-`signal`, `sigemptyset`, `sigprocmask`, `execve`, `_exit`. Anything added to that block must
-keep it that way; the failure mode is not a crash but a child wedged forever before exec,
-which looks like a terminal that opens and never prints.
-
-**Never signal a process group that might still be our own.** `forkpty` makes the child a
-session leader, so its pid doubles as its group id — but `setsid` runs *in the child*, and
-until it has, `getpgid(child)` returns the group the child was forked into, which is ours.
-`killpg` on that would signal Disker and every other child. `ownGroup(of:)` returns nil for
-that window and callers fall back to signalling the single pid.
-
-**The pty tests are `.serialized`.** `signal(SIGTERM, SIG_IGN)` is process-wide, not
-thread-scoped, and swift-testing parallelises by default — so one test's global mutation
-landed on another test's forked child. In parallel the suite failed 10 runs in 20 on a loaded
-machine and about 1 in 20 idle; serially, 0 in 20; each test alone, 20 in 20. A failing child
-died immediately after the fork with wait status 9 (`SIGKILL`) and an empty transcript, and
-it was not memory pressure — no jetsam entries, 47% of memory free. **What sent that SIGKILL
-was never identified**; pinning it down needs `dtrace` and root. Answer that before making
-this suite parallel again.
 
 **Children get default signal dispositions before `exec`.** launchd starts GUI apps with
 `SIGTERM` set to `SIG_IGN`, and unlike an installed handler — which `exec` resets — an ignored
@@ -200,10 +182,9 @@ inheritance left orphaned processes that no `SIGTERM` could reach.
   `NavigationSplitView` paints opaque panes above `.background`.
 - Chart clicks use `NSEvent.clickCount` via an AppKit view, avoiding the delay SwiftUI adds
   while waiting to disambiguate a double-tap.
-- The terminal's key-catching overlay declines hit testing entirely. While it was hit-testable
-  the window handed it every mouse event first, and `NSView` forwards the wheel up the responder
-  chain rather than across to the scroll view beside it — so the transcript could not be
-  scrolled. Focus is kept with a local click monitor instead.
+- **Scaling glass moves its content.** Inside a `GlassEffectContainer`, `scaleEffect` on a glass
+  view enlarges the shape but leaves the content unscaled and pinned to its top-left. Grow the
+  glass by its frame and scale the content before the glass is applied, as the hub does.
 - **The drill stack must never skip a level.** `AppModel.drillPath` is the only record of
   where the chart is, so breadcrumbs, absolute paths, and category colours are all derived
   from it. Drilling into an outer ring moves several levels at once, and appending only the
@@ -233,6 +214,3 @@ symlinks that `zip -r` would mangle.
 
 `Tools/test.sh` wires up swift-testing, which needs `-F` plus rpaths to both
 `.../Developer/Frameworks` and `.../Developer/usr/lib` when running under Command Line Tools.
-
-`ScanCache`'s directory is injectable specifically so the suite cannot delete the real cached
-scan — an early version hard-coded Application Support and did exactly that.
