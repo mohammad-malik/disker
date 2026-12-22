@@ -379,9 +379,9 @@ private final class Counter: @unchecked Sendable {
 struct AdminStepTests {
 
     /// Runs the script without root. `permit` defaults to a path that always exists.
-    private func runAsUser(_ steps: [AdminStep], permit: String = "/") async throws -> [Bool?] {
+    private func runAsUser(_ steps: [AdminStep], permit: String = "/", owner: pid_t = getpid()) async throws -> [Bool?] {
         let process = MoleProcess(
-            executable: "/bin/sh", arguments: ["-c", AdminScript.script(for: steps, permit: permit)],
+            executable: "/bin/sh", arguments: ["-c", AdminScript.script(for: steps, permit: permit, owner: owner)],
             environment: ["PATH": "/usr/bin:/bin"], workingDirectory: "/")
         let output = try await process.run()
         return AdminScript.results(in: output.stdout, count: steps.count)
@@ -434,6 +434,25 @@ struct AdminStepTests {
         #expect(!permit.isHeld)
         #expect(try await run.value == [true, nil])
         #expect(!box.exists(box.root + "/after"))
+    }
+
+    @Test("If Disker has gone, the script ends at once and runs nothing", .timeLimit(.minutes(1)))
+    func ownerGone() async throws {
+        let box = try Sandbox()
+        defer { box.remove() }
+        // A pipe nobody writes to, as a crash leaves behind: opening it would never return.
+        let abandoned = box.root + "/permit"
+        try #require(mkfifo(abandoned, 0o600) == 0)
+        // A process that has already ended and been reaped stands in for Disker.
+        let gone = Process()
+        gone.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try gone.run()
+        gone.waitUntilExit()
+
+        let kept = box.root + "/kept"
+        let steps = [AdminStep(id: "a", title: "A", command: "touch \(MoleConfiguration.shellQuoted(kept))")]
+        #expect(try await runAsUser(steps, permit: abandoned, owner: gone.processIdentifier) == [nil])
+        #expect(!box.exists(kept))
     }
 
     @Test("Stopped before it starts, the administrator prompt never opens")

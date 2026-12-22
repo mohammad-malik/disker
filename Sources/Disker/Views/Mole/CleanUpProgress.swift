@@ -103,7 +103,11 @@ struct CleanUpRunning: View {
                             .font(.headline)
                             .foregroundStyle(.secondary)
                         if progress.isWaitingForAdmin {
-                            Label("Waiting for the administrator password…", systemImage: "lock.shield")
+                            Label(
+                                progress.isStopping
+                                    ? "Finishing the administrator step in progress…"
+                                    : "Waiting for the administrator password…",
+                                systemImage: "lock.shield")
                                 .font(.title2.weight(.semibold))
                         } else if operation == .optimize {
                             Text(progress.currentStep ?? "Starting…")
@@ -184,8 +188,7 @@ struct CleanUpRunning: View {
                 Button(progress.isStopping ? "Stopping…" : "Stop") { cleanUp.stopRun() }
                     .buttonStyle(.glass)
                     .keyboardShortcut(.cancelAction)
-                    // While macOS's password prompt is up, Cancel there is the way out.
-                    .disabled(progress.isStopping || progress.isWaitingForAdmin)
+                    .disabled(progress.isStopping)
             }
         }
     }

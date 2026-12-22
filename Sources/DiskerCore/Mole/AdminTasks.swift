@@ -41,16 +41,20 @@ public enum AdminScript {
     /// `permit` is an `AdminPermit`'s path. Each step looks for it first, so once Stop has
     /// deleted it nothing more starts, even if the password is entered afterwards. The script
     /// keeps it open for reading until it ends, which is how Disker knows it has. Read-only on
-    /// purpose: root must never write to a path the user could swap. Opening it waits for
-    /// Disker's end, so nothing runs if Disker has gone. Steps don't inherit it.
-    static func script(for steps: [AdminStep], permit: String) -> String {
+    /// purpose: root must never write to a path the user could swap. Steps don't inherit it.
+    ///
+    /// `owner` is Disker's process. After a crash or force quit the prompt can outlive it with
+    /// the permit still there, and opening the pipe with nobody at the other end would leave a
+    /// root shell waiting for ever. So the script, and each step, first checks Disker is alive.
+    static func script(for steps: [AdminStep], permit: String, owner: pid_t = getpid()) -> String {
         let permit = MoleConfiguration.shellQuoted(permit)
+        let check = "[ -e \(permit) ] && kill -0 \(owner) 2>/dev/null || exit 0"
         var lines = [
             "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "export PATH",
-            "[ -e \(permit) ] || exit 0", "exec 9<\(permit) || exit 0",
+            check, "exec 9<\(permit) || exit 0",
         ]
         for (index, step) in steps.enumerated() {
-            lines.append("[ -e \(permit) ] || exit 0")
+            lines.append(check)
             lines.append("if ( \(step.command) ) </dev/null >/dev/null 2>&1 9<&-; then echo \(okMarker) \(index); else echo \(failMarker) \(index); fi")
         }
         return lines.joined(separator: "\n") + "\n"
@@ -113,8 +117,7 @@ public enum AdminScript {
         /// The user pressed Cancel in the password prompt.
         case cancelled
         /// Stop was pressed first. Steps not yet started won't run, but one already under way
-        /// as root may have finished, and its report is lost. By now the script has ended, or
-        /// ten seconds have passed waiting for it.
+        /// as root may have finished, and its report is lost. The script has ended by now.
         case stopped
         case failed(String)
     }
@@ -211,10 +214,10 @@ final class AdminPermit: Sendable {
         return write(writer, &byte, 1) == 1 || errno != EPIPE
     }
 
-    /// Returns once no script holds the permit, or after `limit`.
-    func waitForScript(limit: Duration = .seconds(10)) async {
-        let deadline = ContinuousClock.now + limit
-        while isHeld, ContinuousClock.now < deadline {
+    /// Returns once no script holds the permit. No time limit: a step can take minutes, and
+    /// calling the run finished while root is still changing the disk would be untrue.
+    func waitForScript() async {
+        while isHeld {
             // In a task of its own: the caller is cancelled by now, and its sleeps return at once.
             await Task.detached { try? await Task.sleep(for: .milliseconds(50)) }.value
         }

@@ -36,8 +36,12 @@ final class DiskerAppDelegate: NSObject, NSApplicationDelegate {
         guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
         cleanUp.stopRun()
         Task { @MainActor in
-            // MoleProcess escalates to SIGKILL after six seconds, so this ends.
-            while cleanUp.isRunning { try? await Task.sleep(for: .milliseconds(200)) }
+            // MoleProcess escalates to SIGKILL after six seconds. Past fifteen, only an
+            // administrator step can be left: it finishes on its own, and none follows it.
+            let deadline = ContinuousClock.now + .seconds(15)
+            while cleanUp.isRunning, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(200))
+            }
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
